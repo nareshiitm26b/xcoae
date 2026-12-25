@@ -6,12 +6,19 @@ import {
   verifyAuthenticationResponse,
 } from '@simplewebauthn/server'
 import { rand, digest, hash, matches } from '../../lib/security.mjs'
-const origin = new URL(
-    process.env.PORTAL_ORIGIN ||
-      process.env.URL ||
-      'https://coae-x-alumni.netlify.app',
-  ).origin,
-  rpID = new URL(origin).hostname
+// A canonical origin is shared by both portals. Never trust a caller-supplied Host as the RP ID.
+function portalURL(ctx) {
+  const value = process.env.PORTAL_ORIGIN || process.env.URL || ctx.site?.url
+  check(value, 'Set PORTAL_ORIGIN to the published site address.', 503)
+  const site = new URL(value)
+  check(
+    site.protocol === 'https:' ||
+      (site.protocol === 'http:' && site.hostname === 'localhost'),
+    'HTTPS required.',
+    503,
+  )
+  return site
+}
 function check(ok, msg = 'Check the details and try again.', status = 400) {
   if (!ok) throw Object.assign(new Error(msg), { status })
 }
@@ -41,7 +48,7 @@ function password(v) {
   return v
 }
 const denied =
-  'Email, password or setup code is incorrect, or access has expired.'
+  'Check your admin email and password. If the temporary password expired, ask the site owner to reset it.'
 const unavailable =
   'The database is temporarily unavailable. Try again in a moment.'
 function connectionIssue(error) {
@@ -97,9 +104,15 @@ export default async function api(req, ctx) {
       '; Path=/; HttpOnly; Secure; SameSite=Strict'
   }
   try {
+    const { origin, hostname: rpID } = portalURL(ctx)
+    check(
+      req.headers.get('origin') === origin &&
+        new URL(req.url).origin === origin,
+      'Open the portal at ' + origin + ' to continue.',
+      403,
+    )
     check(
       req.method === 'POST' &&
-        req.headers.get('origin') === origin &&
         req.headers.get('content-type')?.split(';')[0].trim().toLowerCase() ===
           'application/json',
       'Request not allowed.',
@@ -107,8 +120,13 @@ export default async function api(req, ctx) {
     )
     const raw = await req.text()
     check(raw.length < 505000, 'Choose a smaller photo.')
-    const b = JSON.parse(raw)
-    check(b && typeof b === 'object')
+    let b
+    try {
+      b = JSON.parse(raw)
+    } catch {
+      check(false, 'Invalid request.')
+    }
+    check(b && typeof b === 'object' && !Array.isArray(b))
     const { action: a } = b
     const staff = b.staff === true
     if (staff) cookie = '__Host-coae-staff'
@@ -185,7 +203,7 @@ export default async function api(req, ctx) {
         pw = password(b.password)
       await limit('login:' + ctx.ip + ':' + id, 10, 600)
       const m = await one(
-        'select * from members where email=$1 and active and admin=$2 and (not temporary or valid_until>now() or setup is not null)',
+        'select * from members where email=$1 and active and admin=$2 and (not temporary or valid_until>now())',
         id,
         b.staff === true,
       )
@@ -194,9 +212,7 @@ export default async function api(req, ctx) {
         m?.pw || '0000000000000000000000.' + '0'.repeat(86),
       )
       check(
-        m &&
-          correct &&
-          (!m.setup || digest(String(b.code || '').trim()) === m.setup),
+        m && correct,
         staff
           ? denied
           : 'Check your alumni email and password. For an expired invitation, ask for a reset.',
@@ -204,23 +220,37 @@ export default async function api(req, ctx) {
       )
       return sign(m)
     }
+    const loginKind = staff ? 'login:admin' : 'login:alumni'
     if (a === 'authStart')
       return challenge(
-        'login',
+        loginKind,
         await generateAuthenticationOptions({
           rpID,
+          timeout: 90000,
           userVerification: 'required',
         }),
       )
     if (a === 'authEnd') {
-      const expected = await consume('login'),
+      const expected = await consume(loginKind),
         r = b.response
       const m = await one(
         'select m.*,k.pub,k.counter from keys k join members m on k.member=m.id where k.id=$1 and m.active and not m.temporary and m.admin=$2',
         str(r?.id, 1500),
         b.staff === true,
       )
-      check(m, 'No matching passkey for this portal.', 403)
+      check(
+        m,
+        'Choose a passkey for this ' +
+          (staff ? 'admin' : 'alumni') +
+          ' account, or sign in with your password and add one under Profile → Security.',
+        403,
+      )
+      if (r.response?.userHandle != null)
+        check(
+          r.response.userHandle === Buffer.from(m.id).toString('base64url'),
+          'Passkey account mismatch.',
+          403,
+        )
       const result = await verifyAuthenticationResponse({
         ...expected,
         response: r,
@@ -243,7 +273,7 @@ export default async function api(req, ctx) {
       return sign(m)
     }
     const m = await one(
-      "select m.*,s.fresh>now()-interval '10 minutes' as recent from sessions s join members m on m.id=s.member and m.version=s.version where s.token=$1 and s.expires>now() and m.active and m.admin=$2",
+      "select m.*,s.fresh>now()-interval '10 minutes' as recent from sessions s join members m on m.id=s.member and m.version=s.version where s.token=$1 and s.expires>now() and m.active and m.admin=$2 and (not m.temporary or m.valid_until>now())",
       token,
       staff,
     )
@@ -268,7 +298,7 @@ export default async function api(req, ctx) {
       const updated = await one(
         `with updated as (
           update members set pw=$1,temporary=false,setup=null,valid_until=null,version=version+1
-          where id=$2 and version=$3 and active returning *
+          where id=$2 and version=$3 and active and (not temporary or valid_until>now()) returning *
         ), issue as (
           insert into sessions(token,member,version) select $4,id,version from updated returning member
         )
@@ -283,30 +313,48 @@ export default async function api(req, ctx) {
       return reply({ me: pub(updated) })
     }
     check(!m.temporary, 'Change your temporary password first.', 403)
+    if (a === 'reauth') {
+      await limit('pw' + m.id, 8, 600)
+      check(
+        await matches(password(b.password), m.pw),
+        'Incorrect password.',
+        403,
+      )
+      check(
+        await one(
+          'update sessions set fresh=now() where token=$1 and version=$2 and expires>now() returning member',
+          token,
+          m.version,
+        ),
+        'Please sign in again.',
+        401,
+      )
+      return reply({})
+    }
+    const addKind = 'add:' + token
     if (a === 'keys')
       return reply({
+        recent: m.recent,
         keys: await q(
           'select id,added from keys where member=$1 order by added',
           m.id,
         ),
       })
     if (['register', 'confirm', 'forget'].includes(a))
-      check(
-        m.recent,
-        'Sign out and sign in again before changing passkeys.',
-        403,
-      )
+      check(m.recent, 'Confirm your password to manage passkeys.', 428)
     if (a === 'register') {
+      await limit('add-key:' + m.id, 20, 600)
       const ids = await q('select id from keys where member=$1', m.id)
       check(ids.length < 10, 'Remove a passkey first.')
       return challenge(
-        'add',
+        addKind,
         await generateRegistrationOptions({
-          rpName: 'CoAE X',
+          rpName: 'XCoAE',
           rpID,
-          userID: Buffer.from(m.id),
+          timeout: 90000,
+          userID: new TextEncoder().encode(m.id),
           userName: m.email,
-          userDisplayName: m.display,
+          userDisplayName: (staff ? 'Admin · ' : 'Alumni · ') + m.display,
           attestationType: 'none',
           excludeCredentials: ids,
           authenticatorSelection: {
@@ -318,20 +366,24 @@ export default async function api(req, ctx) {
       )
     }
     if (a === 'confirm') {
-      const expected = await consume('add', m.id)
+      const expected = await consume(addKind, m.id)
       const result = await verifyRegistrationResponse({
         ...expected,
         response: b.response,
       }).catch(() => null)
       check(result?.verified, 'Could not verify this passkey.')
       const c = result.registrationInfo.credential
-      await q(
-        'insert into keys(id,member,pub,counter) select $1,id,$2,$3 from members where id=$4 and version=$5 and active and not temporary',
-        c.id,
-        Buffer.from(c.publicKey).toString('base64url'),
-        c.counter,
-        m.id,
-        m.version,
+      check(
+        await one(
+          'insert into keys(id,member,pub,counter) select $1,id,$2,$3 from members where id=$4 and version=$5 and active and not temporary returning id',
+          c.id,
+          Buffer.from(c.publicKey).toString('base64url'),
+          c.counter,
+          m.id,
+          m.version,
+        ),
+        'Please sign in again.',
+        401,
       )
       return reply({})
     }
@@ -372,6 +424,16 @@ export default async function api(req, ctx) {
           '%' + str(b.search || '', 80, true) + '%',
         ),
       })
+    if (a === 'photos') {
+      check(Array.isArray(b.ids) && b.ids.length > 0 && b.ids.length <= 4)
+      const ids = [...new Set(b.ids.map(number))]
+      return reply({
+        photos: await q(
+          'select id,image,expires from content where id=any($1::int[]) and image is not null and expires>now()',
+          ids,
+        ),
+      })
+    }
     if (a === 'image') {
       const row = await one(
         'select image from content where id=$1 and expires>now()',
@@ -415,6 +477,7 @@ export default async function api(req, ctx) {
       return reply({ rows })
     }
     if (a === 'write') {
+      check(!(b.room && b.parent))
       await limit('post' + m.id, 35, 60)
       const body = str(b.body, b.room ? 1000 : 2000, true),
         image = b.image || null
@@ -422,14 +485,24 @@ export default async function api(req, ctx) {
         check(
           typeof image === 'string' &&
             image.length <= 480000 &&
-            /^data:image\/webp;base64,UklGR[A-Za-z0-9+/]+=*$/.test(image),
+            /^data:image\/(?:webp;base64,UklGR|jpeg;base64,\/9j\/)[A-Za-z0-9+/]+={0,2}$/.test(
+              image,
+            ),
           'Invalid or oversized photo.',
+        )
+        const bytes = Buffer.from(image.split(',')[1], 'base64')
+        check(
+          bytes.length > 12 &&
+            (image.startsWith('data:image/jpeg;')
+              ? bytes[0] === 255 && bytes[1] === 216
+              : bytes.toString('ascii', 8, 12) === 'WEBP'),
+          'Invalid photo format.',
         )
         await limit('images' + m.id, 20, 3600)
       }
       check(image || body, 'Write a message or attach a photo.')
       const row = await one(
-        "insert into content(author,body,image,room,parent,expires) select $1,$2,$3,$4,$5,least(now()+hours*interval '1 hour',p.expires) from settings left join content p on p.id=$5 where $5::int is null or (p.room is null and p.parent is null and p.expires>now()) returning id",
+        "insert into content(author,body,image,room,parent,expires) select $1,$2,$3,$4,$5,least(now()+hours*interval '1 hour',p.expires) from settings left join content p on p.id=$5 where $5::int is null or (p.room is null and p.parent is null and p.expires>now()) returning id,expires",
         m.id,
         body,
         image,
@@ -443,12 +516,17 @@ export default async function api(req, ctx) {
       const id = number(b.id),
         k = b.kind
       check(['like', 'bookmark', 'repost'].includes(k))
+      check(typeof b.on === 'boolean')
       if (b.on)
-        await q(
-          "insert into reactions(item,member,kind) select id,$2,$3 from content where id=$1 and expires>now() and ($3='like' or (parent is null and room is null)) on conflict do nothing",
-          id,
-          m.id,
-          k,
+        check(
+          await one(
+            "insert into reactions(item,member,kind) select id,$2,$3 from content where id=$1 and expires>now() and ($3='like' or (parent is null and room is null)) on conflict(item,member,kind) do update set kind=excluded.kind returning item",
+            id,
+            m.id,
+            k,
+          ),
+          'This post has expired or was removed.',
+          404,
         )
       else
         await q(
@@ -486,6 +564,8 @@ export default async function api(req, ctx) {
         batch = str(b.batch, 24, true)
       check(
         /^\d{4}-\d\d-\d\d$/.test(dob) &&
+          Number.isFinite(Date.parse(dob)) &&
+          new Date(dob).toISOString().slice(0, 10) === dob &&
           Date.parse(dob) < Date.now() &&
           dob > '1900-01-01',
         'Check the date of birth.',
@@ -555,10 +635,17 @@ export default async function api(req, ctx) {
     }
     check(false, 'Unknown action.', 404)
   } catch (e) {
-    if (connectionIssue(e) || e.status === 503)
+    if (e.status === 503)
+      return Response.json({ error: e.message }, { headers, status: 503 })
+    if (connectionIssue(e))
       return Response.json({ error: unavailable }, { headers, status: 503 })
     if (e.status && e.status >= 400 && e.status < 500)
       return Response.json({ error: e.message }, { headers, status: e.status })
+    if (['22P02', '23503', '22008'].includes(e.code))
+      return Response.json(
+        { error: 'Check your details or refresh the page.' },
+        { headers, status: 400 },
+      )
     const conflict = e.code === '23505'
     if (!conflict) console.error('Portal request failed', e.code || e.name)
     return Response.json(

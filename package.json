@@ -1,7 +1,7 @@
 {
-  "name": "coae-x",
-  "version": "1.0.0",
-  "description": "CoAE X alumni network",
+  "name": "xcoae",
+  "version": "1.1.0",
+  "description": "XCoAE alumni network",
   "directories": {
     "lib": "lib",
     "test": "tests"
@@ -9,7 +9,10 @@
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test tests/*.test.mjs",
-    "pack:neon": "node pack.mjs"
+    "pack:neon": "node pack.mjs",
+    "test:browser": "node tests/browser.mjs",
+    "admin:create": "node lib/seed.mjs",
+    "admin:reset": "node lib/seed.mjs --reset"
   },
   "keywords": [],
   "author": "",
@@ -24,5 +27,13 @@
     "lucide": "0.468.0",
     "pg": "8.16.3"
   },
-  "private": true
+  "private": true,
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
+    "playwright-core": "^1.66.1",
+    "prettier": "^3.10.3"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
 }

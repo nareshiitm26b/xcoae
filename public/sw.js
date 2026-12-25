@@ -6,7 +6,7 @@ self.addEventListener('fetch', (e) => {
       fetch(e.request).catch(
         () =>
           new Response(
-            '<meta name="viewport" content="width=device-width"><body style="font:20px system-ui;margin:10%"><h1>CoAE X</h1><p>Reconnect to view your private alumni network.</p><a href="/">Try again</a>',
+            '<meta name="viewport" content="width=device-width"><body style="font:20px system-ui;margin:10%"><h1>XCoAE</h1><p>Reconnect to view your private alumni network.</p><a href="">Try again</a>',
             { headers: { 'Content-Type': 'text/html' } },
           ),
       ),

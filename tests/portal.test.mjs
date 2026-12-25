@@ -7,6 +7,7 @@ const origin =
   process.env.PORTAL_ORIGIN ||
   process.env.URL ||
   'https://coae-x-alumni.netlify.app'
+process.env.PORTAL_ORIGIN = origin
 test('salted password verification', async () => {
   const temp = rand(16)
   const a = await hash(temp),
