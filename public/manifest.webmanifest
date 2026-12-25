@@ -1,6 +1,6 @@
 {
- "name": "CoAE X",
- "short_name": "CoAE X",
+ "name": "XCoAE",
+ "short_name": "XCoAE",
  "start_url": "/",
  "scope": "./",
  "display": "standalone",

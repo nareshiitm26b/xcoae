@@ -1,4 +1,5 @@
-import { startRegistration, startAuthentication } from '@simplewebauthn/browser'
+import { passkeys } from './lib/passkeys.js'
+import { photoStore, compressPhoto } from './lib/photos.js'
 import {
   createElement,
   House,
@@ -105,13 +106,28 @@ const esc = (s) =>
         c
       ],
   )
-const ic = (i, n = 21) =>
-  createElement(icons[i], {
-    width: n,
-    height: n,
-    'stroke-width': 1.85,
-    'aria-hidden': true,
-  }).outerHTML
+const svgCache = new Map()
+function ic(i, n = 21) {
+  const key = i + ':' + n
+  if (!svgCache.has(key)) {
+    const [tag, attrs, children] = icons[i]
+    svgCache.set(
+      key,
+      createElement([
+        tag,
+        {
+          ...attrs,
+          width: n,
+          height: n,
+          'stroke-width': 1.85,
+          'aria-hidden': true,
+        },
+        children,
+      ]).outerHTML,
+    )
+  }
+  return svgCache.get(key)
+}
 const btn = (act, icon, label, cl = '', attrs = '') =>
   `<button type="button" class="${cl}" data-act="${act}" ${attrs}>${icon ? ic(icon) : ''}${label ? '<span>' + label + '</span>' : ''}</button>`
 const ib = (act, icon, label, cl = '', attrs = '') =>
@@ -122,7 +138,9 @@ const ib = (act, icon, label, cl = '', attrs = '') =>
     'round ' + cl,
     `aria-label="${label}" title="${label}" ${attrs}`,
   )
-const brand = `<div class="brand"><img src="/icon-192.png" alt="">CoAE X</div>`
+const keys = passkeys(api)
+const pictures = photoStore(api)
+const brand = `<div class="brand"><img src="/icon-192.png" alt="">XCoAE</div>`
 const field = (
   label,
   name,
@@ -206,10 +224,18 @@ async function api(action, args = {}) {
     .json()
     .catch(() => ({ error: 'Connection interrupted. Please retry.' }))
   if (res.status === 401 && me) login()
-  if (data.error || !res.ok) throw Error(data.error || 'Please try again.')
+  if (data.error || !res.ok)
+    throw Object.assign(Error(data.error || 'Please try again.'), {
+      status: res.status,
+    })
   return data
 }
 function login() {
+  keys.clear()
+  pictures.clear()
+  observer.disconnect()
+  clearTimeout(toastTimer)
+  $('#toast').classList.remove('show')
   clearInterval(timer)
   generation++
   me = null
@@ -225,23 +251,35 @@ function login() {
   selected = null
   close()
   document.body.classList.remove('dark')
-  root.innerHTML = `<div class="auth"><section class="scene"><div class="caption"><h1>Once classmates.<br>Always connected.</h1><span>${ic('MapPin', 17)} Chennai, India</span></div></section>
+  root.innerHTML = `<div class="auth"><section class="scene"><div class="location">${ic('MapPin', 16)} Chennai, India</div><div class="caption"><h1>Once classmates.<br>Always connected.</h1><p>Centre of Academic Excellence · Saidapet</p></div></section>
  <section class="entry"><header>${brand}${staff ? ic('ShieldCheck', 28) : btn('install', 'Download', 'Install app', 'outline small install')}</header>
  <div class="signin"><div class="eyebrow">${ic(staff ? 'ShieldCheck' : 'GraduationCap', 20)} ${staff ? 'Administration' : 'Alumni portal'}</div>
  <h1>${staff ? 'Admin sign in' : 'Welcome back'}</h1>
- <p>${staff ? 'Use your administrator credentials.' : 'Sign in to your CoAE X account.'}</p>
- <form id="login">${field('Email address', 'email', 'email', '', 'required autocomplete="username"', 'Mail', 'you@example.com')}
+ <p>${staff ? 'First time? Use your email and temporary password.' : 'Sign in to your alumni network.'}</p>
+ <form id="login">${field('Email address', 'email', 'email', '', 'required autocomplete="username" inputmode="email" autocapitalize="none" maxlength="254"', 'Mail', 'you@example.com')}
  ${pass()}
- ${staff ? field('Setup code · first sign-in only', 'code', 'password', '', 'autocomplete="one-time-code" spellcheck="false"', 'KeyRound', 'From your private setup file') : ''}
  <div id="signError" class="error" role="alert" hidden></div>${submit('Sign in', 'ArrowRight')}</form>
  <div class="or">or</div>${btn('passkey', 'Fingerprint', 'Sign in with passkey', 'outline wide')}
- <div class="help">${staff ? 'Restricted access' : 'Need help signing in? ' + btn('help', '', 'Get help', 'link')}</div></div>
- <footer>${ic('LockKeyhole', 15)} Private network · ${staff ? 'Staff' : 'Invited alumni'} only</footer></section></div>`
+ <div class="help">Need help signing in? ${btn('help', '', 'Get help', 'link')}</div></div>
+ <footer>${ic('LockKeyhole', 15)} Private network · ${staff ? 'Staff' : 'Invited alumni'} only · v1.1</footer></section></div>`
+  if (!keys.supported()) {
+    $('.or').hidden = true
+    $('[data-act="passkey"]').hidden = true
+  }
   if (matchMedia('(display-mode: standalone)').matches) $('.install')?.remove()
 }
 function setup(mode) {
-  root.innerHTML = `<div class="setup">${brand}<h1>${mode === 'password' ? 'Set your password' : mode === 'name' ? 'Choose a display name' : 'Add a passkey'}</h1>
- ${mode === 'password' ? `<p>Replace your temporary password to continue.</p><form id="password">${pass('New password', 'next', true)}${pass('Confirm password', 'confirm', true)}${submit('Continue')}</form>` : mode === 'name' ? `<p>Alumni will see this name. Your email and date of birth stay private.</p><form id="publicName">${field('Display name', 'display', 'text', '', 'required maxlength="48"')}${submit('Continue')}</form>` : `<p>Use your phone or computer’s fingerprint, face or PIN to sign in. You can also keep using your password.</p>${btn('addKey', 'Fingerprint', 'Create passkey', 'primary wide')}${btn('skip', '', 'Maybe later', 'wide')}`}${btn('logout', 'LogOut', 'Sign out', 'link')}</div>`
+  root.innerHTML = `<div class="setup">${brand}<div class="eyebrow">${ic(mode === 'key' ? 'Fingerprint' : 'ShieldCheck')} Account setup</div><h1>${mode === 'password' ? 'Set your password' : mode === 'name' ? 'Choose a display name' : 'Add a passkey'}</h1>
+ ${mode === 'password' ? `<p>Replace your temporary password to continue.</p><form id="password">${pass('New password', 'next', true)}${pass('Confirm password', 'confirm', true)}${submit('Continue')}</form>` : mode === 'name' ? `<p>Alumni will see this name. Your email and date of birth stay private.</p><form id="publicName">${field('Display name', 'display', 'text', '', 'required maxlength="48"')}${submit('Continue')}</form>` : `<p>Use your fingerprint, face or screen lock to sign in to ${esc(location.hostname)}. Your password will still work.</p>${btn('addKey', 'Fingerprint', 'Create passkey', 'primary wide')}${btn('skip', '', 'Maybe later', 'wide')}`}<div id="signError" role="alert" class="error" hidden></div>${btn('logout', 'LogOut', 'Sign out', 'link')}</div>`
+  if (mode === 'key') {
+    if (keys.supported()) keys.prepare()
+    else {
+      $('.setup p').textContent =
+        'Passkeys are unavailable in this browser. Continue with your password.'
+      $('.setup [data-act="addKey"]').hidden = true
+      $('.setup [data-act="skip"]').textContent = 'Continue'
+    }
+  }
 }
 async function enter(user) {
   me = user
@@ -272,7 +310,9 @@ async function authAction(a, el) {
   } else if (a === 'help')
     pop(
       'Sign-in help',
-      '<p>Use the email and temporary password your alumni administrator gave you. You’ll choose a new password on first sign-in.</p><p>Lost your password or changed devices? Try your passkey, or ask your administrator to reset access. Never share a passkey or a password.</p>',
+      staff
+        ? '<p>Enter your admin email and temporary password, then choose a password with at least 12 characters. If the temporary password expired, the site owner can reset it from a private terminal.</p><p>For a new device, sign in with your password and open Profile → Security.</p>'
+        : '<p>Use the email and temporary password your alumni administrator gave you. You’ll choose a new password on first sign-in.</p><p>Lost your password or changed devices? Try your passkey, or ask your administrator to reset access. Never share a passkey or a password.</p>',
     )
   else if (a === 'install') {
     if (installEvent) {
@@ -280,29 +320,23 @@ async function authAction(a, el) {
       installEvent = null
     } else
       pop(
-        'Install CoAE X',
+        'Install XCoAE',
         '<p><b>Android or desktop</b></p><p>Open this website in Chrome or Edge. Open the browser menu and choose Install app or Add to Home screen.</p><p><b>iPhone or iPad</b></p><p>In Safari, tap Share, then Add to Home Screen.</p>',
       )
   } else if (a === 'passkey' || a === 'addKey') {
-    if (!window.PublicKeyCredential)
-      throw Error('Use a passkey-enabled browser on HTTPS.')
-    const add = a === 'addKey',
-      data = await api(add ? 'register' : 'authStart')
-    const response = await (add ? startRegistration : startAuthentication)({
-      optionsJSON: data.options,
-    })
-    const result = await api(add ? 'confirm' : 'authEnd', {
-      id: data.id,
-      response,
-    })
+    const add = a === 'addKey'
+    if ($('#signError')) $('#signError').hidden = true
+    const result = await keys.run(add)
+    if (!result) return
     if (add) {
       close()
       toast('Passkey added')
-      if (view === 'profile' && $('#content')) await navigate('profile')
-      else await enter(me)
+      if (!$('.layout')) await enter(me)
     } else await enter(result.me)
-  } else if (a === 'skip') await enter(me)
-  else if (a === 'logout') {
+  } else if (a === 'skip') {
+    keys.clear()
+    await enter(me)
+  } else if (a === 'logout') {
     await api('logout')
     history.replaceState(null, '', location.pathname)
     login()
@@ -310,6 +344,12 @@ async function authAction(a, el) {
   else await interact(a, el)
 }
 async function handle(id, d, f) {
+  if (id === 'reauth') {
+    await api('reauth', d)
+    keys.clear()
+    await security()
+    return
+  }
   if (id === 'login') {
     $('#signError').hidden = true
     await enter((await api('login', d)).me)
@@ -329,11 +369,16 @@ async function handle(id, d, f) {
 }
 async function busy(el, fn) {
   if (!el || el.disabled) return
+  const group = el.closest('.signin,.setup,dialog')
+  if (group?.querySelector('[aria-busy="true"]')) return
+  if (group && !['eye', 'help', 'install'].includes(el.dataset.act))
+    group.querySelectorAll('.error').forEach((p) => (p.hidden = true))
   el.disabled = true
   el.setAttribute('aria-busy', 'true')
   try {
     await fn()
   } catch (e) {
+    if (e.status === 428 && me) return confirmPassword()
     const message =
       e.name === 'NotAllowedError'
         ? 'Passkey request cancelled or unavailable.'
@@ -344,6 +389,7 @@ async function busy(el, fn) {
       p.className = 'error'
       p.textContent = message
       dialog.append(p)
+      p.scrollIntoView({ block: 'nearest' })
     } else if ($('#signError')) {
       $('#signError').textContent = message
       $('#signError').hidden = false
@@ -361,7 +407,7 @@ document.addEventListener('submit', (e) => {
   e.preventDefault()
   let f = e.target
   busy(f.querySelector('[type="submit"]'), () =>
-    handle(f.id, Object.fromEntries(new FormData(f)), f),
+    handle(f.getAttribute('id'), Object.fromEntries(new FormData(f)), f),
   )
 })
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -437,10 +483,12 @@ const tabs = () =>
     )
     .join('')
 async function shell() {
+  const current = me
   info = await api('info')
+  if (!me || me !== current) return
   root.innerHTML = `<div class="layout"><aside class="rail">${brand}<nav>${tabs()}</nav>${btn('compose', 'PenLine', 'Post', 'primary wide postBtn', 'aria-label="Create a post"')}<div class="grow"></div>${btn('theme', document.body.classList.contains('dark') ? 'Sun' : 'Moon', 'Appearance', 'util')}${btn('logout', 'LogOut', 'Sign out', 'util')}</aside>
  <section class="stream"><header class="top"></header><div id="content"></div></section>
- <aside class="side"><div class="campus"></div><section><h3>CoAE X Alumni</h3><p>${info.total} alumni · Private network</p>${btn('nav', 'UsersRound', 'Find classmates', 'outline small', 'data-view="explore"')}</section><section><h3>Group chats</h3>${info.rooms
+ <aside class="side"><div class="campus"></div><section><h3>XCoAE Alumni</h3><p>${info.total} alumni · Private network</p>${btn('nav', 'UsersRound', 'Find classmates', 'outline small', 'data-view="explore"')}</section><section><h3>Group chats</h3>${info.rooms
    .slice(0, 5)
    .map((r) =>
      btn('room', 'Hash', esc(r.name), 'channel', 'data-id="' + r.id + '"'),
@@ -448,7 +496,12 @@ async function shell() {
    .join('')}</section>
  <div class="note">${ic('Clock3', 17)} New posts and messages expire after ${info.hours} hours.</div>${btn('install', 'Download', 'Install app', 'link small')}</aside></div>`
   const id = Number(location.hash.slice(6))
-  if (!staff && location.hash.startsWith('#post-') && id > 0) {
+  if (
+    location.hash.startsWith('#post-') &&
+    Number.isSafeInteger(id) &&
+    id > 0 &&
+    id < 2147483647
+  ) {
     focusPost = id
     await navigate('thread')
   } else await navigate(staff ? 'manage' : 'home')
@@ -478,7 +531,7 @@ function post(r, compact = false) {
             : ''),
       )
   return `<article data-item="${id}" data-exp="${Date.parse(r.expires)}"><div class="byline">${person({ ...r, id: r.author })}<small>· ${when(r.created)}</small><div class="grow"></div>${me.admin || r.author === me.id ? ib('remove', 'Trash2', 'Delete', 'muted', 'data-id="' + id + '"') : ''}</div>
- <div class="copy"><div class="body">${esc(r.body)}</div>${r.photo ? '<button class="picture" data-act="zoom" data-id="' + id + '"><img data-photo="' + id + '" alt="Attached photo"></button>' : ''}
+ <div class="copy"><div class="body">${esc(r.body)}</div>${r.photo ? '<button class="picture waiting" aria-label="Open photo" data-act="zoom" data-id="' + id + '"><img decoding="async" data-photo="' + id + '" alt="Attached photo"></button>' : ''}
  <div class="actions">${compact ? '' : action('thread', 'MessageCircle', 'Replies', r.replies) + action('repost', 'Repeat2', 'Repost to profile', r.reposts)}${action('like', 'Heart', 'Like', r.likes)}${compact ? '' : action('bookmark', 'Bookmark', 'Bookmark') + action('share', 'Share', 'Share link')}${action('download', 'Download', 'Download')}</div></div></article>`
 }
 function draw() {
@@ -509,24 +562,44 @@ function draw() {
                   ? 'Share a campus memory, a question or a job opening.'
                   : '',
               )
-  $('#more').hidden = rows.length === 0 || rows.length % 30 !== 0
+  $('#more').hidden = !hasMore
   photos()
 }
-const observer = new IntersectionObserver(
-  (entries) =>
-    entries.forEach(async (e) => {
-      if (!e.isIntersecting) return
-      const img = e.target
-      observer.unobserve(img)
-      try {
-        img.src = (await api('image', { id: Number(img.dataset.photo) })).image
-      } catch {
-        img.alt = 'Photo unavailable'
-      }
-    }),
-  { rootMargin: '240px' },
-)
+async function showPhoto(img) {
+  const button = img.parentElement
+  button.classList.remove('failed')
+  button.classList.add('waiting')
+  try {
+    const src = await pictures.get(Number(img.dataset.photo))
+    if (!img.isConnected) return
+    img.src = src
+    await img.decode()
+    button.classList.remove('waiting')
+    button.setAttribute('aria-label', 'Open photo')
+    return src
+  } catch {
+    if (!img.isConnected) return
+    button.classList.remove('waiting')
+    button.classList.add('failed')
+    button.setAttribute('aria-label', 'Retry photo')
+    img.removeAttribute('src')
+  }
+}
+const observer =
+  'IntersectionObserver' in window
+    ? new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries)
+            if (entry.isIntersecting) {
+              observer.unobserve(entry.target)
+              showPhoto(entry.target)
+            }
+        },
+        { rootMargin: '480px' },
+      )
+    : { observe: showPhoto, disconnect() {} }
 function photos() {
+  observer.disconnect()
   all('[data-photo]:not([src])').forEach((img) => observer.observe(img))
 }
 function query() {
@@ -544,20 +617,46 @@ function query() {
               ? { search }
               : {}
 }
+let loadNumber = 0,
+  loading = false,
+  hasMore = false
 async function refresh(more = false, quiet = false) {
-  const gen = generation
-  const result = await api('list', {
-    ...query(),
-    ...(more ? { before: rows.at(-1).id } : {}),
-  })
-  if (gen !== generation) return
-  const key = JSON.stringify(result.rows)
-  if (quiet && stamp === key) return
-  stamp = key
-  rows = more ? [...rows, ...result.rows] : result.rows
-  draw()
+  if ((quiet && loading) || (more && !rows.length)) return
+  const gen = generation,
+    load = ++loadNumber
+  loading = true
+  try {
+    const result = await api('list', {
+      ...query(),
+      ...(more ? { before: rows.at(-1).id } : {}),
+    })
+    if (gen !== generation || load !== loadNumber) return
+    hasMore = result.rows.length === 30
+    const key = JSON.stringify(result.rows)
+    if (quiet && stamp === key) return
+    stamp = key
+    rows = more ? [...rows, ...result.rows] : result.rows
+    draw()
+  } finally {
+    if (load === loadNumber) loading = false
+  }
 }
 async function navigate(next) {
+  const expected = generation + 1
+  try {
+    await openView(next)
+  } catch (err) {
+    if (generation !== expected || !me) return
+    const target = $('#items') || $('#content')
+    if (!target) throw err
+    target.innerHTML =
+      empty('RefreshCw', 'Could not load this page', esc(err.message)) +
+      '<div class="center">' +
+      btn('reload', 'RefreshCw', 'Try again', 'outline') +
+      '</div>'
+  }
+}
+async function openView(next) {
   clearInterval(timer)
   observer.disconnect()
   const gen = ++generation
@@ -567,11 +666,13 @@ async function navigate(next) {
   attached = null
   stamp = null
   view = next
-  all('nav button').forEach((b) =>
-    b.classList.toggle('current', b.dataset.view === view),
-  )
+  all('nav button').forEach((b) => {
+    b.classList.toggle('current', b.dataset.view === view)
+    if (b.dataset.view === view) b.setAttribute('aria-current', 'page')
+    else b.removeAttribute('aria-current')
+  })
   $('.top').innerHTML =
-    `<div class="row">${['person', 'thread'].includes(view) ? ib('nav', 'ArrowLeft', 'Home', '', 'data-view="home"') : '<img alt="CoAE X" src="/icon-192.png">'}<h2>${navs[view][1]}</h2></div><div class="row">${ib('reload', 'RefreshCw', 'Refresh')}${ib('menu', 'Menu', 'Menu', 'mobile')}</div>`
+    `<div class="row">${['person', 'thread'].includes(view) ? ib('nav', 'ArrowLeft', 'Home', '', 'data-view="home"') : '<img alt="XCoAE" src="/icon-192.png">'}<h2>${navs[view][1]}</h2></div><div class="row">${ib('reload', 'RefreshCw', 'Refresh')}${ib('menu', 'Menu', 'Menu', 'mobile')}</div>`
   $('#content').innerHTML = '<div class="pending"></div>'
   window.scrollTo(0, 0)
   if (view === 'manage') return management(gen)
@@ -601,10 +702,10 @@ async function navigate(next) {
   if (view === 'profile' || view === 'person') {
     const self = view === 'profile',
       u = self ? me : selected
-    const keys = self ? (await api('keys')).keys : []
+
     if (gen !== generation) return
     before = `<div class="cover"></div><section class="profile">${avatar(u)}<h2>${esc(u.display)} ${badge(u)}</h2><small>${esc(u.batch)}</small><p>${esc(u.bio)}</p>
-  ${self ? `<div class="row wrap">${btn('editProfile', 'PenLine', 'Edit profile', 'outline small')}${btn('security', 'KeyRound', 'Security', 'outline small')}${btn('logout', 'LogOut', 'Sign out', 'small')}</div><div hidden id="keyList">${keys.map((k, i) => `<div class="row between">Passkey ${i + 1} · ${new Date(k.added).toLocaleDateString()}${ib('forget', 'Trash2', 'Remove passkey', 'danger', 'data-key="' + esc(k.id) + '"')}</div>`).join('')}</div>` : ''}</section><h3 class="section">Posts & reposts</h3>`
+  ${self ? `<div class="row wrap">${btn('editProfile', 'PenLine', 'Edit profile', 'outline small')}${btn('security', 'KeyRound', 'Security', 'outline small')}${btn('logout', 'LogOut', 'Sign out', 'small')}</div>` : ''}</section><h3 class="section">Posts & reposts</h3>`
   }
   $('#content').innerHTML =
     before +
@@ -616,6 +717,7 @@ async function navigate(next) {
         if (
           !document.hidden &&
           rows.length <= 30 &&
+          !document.querySelector('article [aria-busy]') &&
           !dialog.open &&
           window.scrollY < 100
         )
@@ -626,8 +728,16 @@ async function navigate(next) {
 }
 setInterval(() => {
   if (!me) return
+  pictures.prune()
   for (const el of all('[data-exp]'))
     if (+el.dataset.exp <= Date.now()) {
+      if (el.closest('#original')) {
+        if (dialog.querySelector('.full')) close()
+        $('#content').innerHTML = empty('Clock3', 'This post expired')
+        rows = []
+        generation++
+        break
+      }
       el.remove()
       rows = rows.filter((x) => x.id !== Number(el.dataset.item))
       if (dialog.querySelector('.full')) close()
@@ -635,6 +745,7 @@ setInterval(() => {
 }, 1000)
 window.addEventListener('hashchange', () => {
   if (me && !me.temporary && location.hash.startsWith('#post-')) {
+    if (!$('.top') || !/^#post-[1-9]\d*$/.test(location.hash)) return
     focusPost = Number(location.hash.slice(6))
     navigate('thread').catch((e) => toast(e.message))
   }
@@ -664,23 +775,13 @@ document.addEventListener('change', async (e) => {
   const gen = generation,
     file = e.target.files[0],
     publish = $('#composer [type=submit]')
-  publish.disabled = true
+  const attach = $('[data-act="attach"]')
+  if (publish.disabled) return
+  publish.disabled = attach.disabled = true
+  const preview = $('#preview')
+  preview.setAttribute('aria-busy', 'true')
   try {
-    if (file.size > 16000000) throw Error('Choose a photo under 16 MB.')
-    const bitmap = await createImageBitmap(file),
-      canvas = document.createElement('canvas')
-    const scale = Math.min(1, 1440 / Math.max(bitmap.width, bitmap.height))
-    canvas.width = bitmap.width * scale
-    canvas.height = bitmap.height * scale
-    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-    bitmap.close()
-    let data
-    for (let q = 0.86; q > 0.19; q -= 0.1) {
-      data = canvas.toDataURL('image/webp', q)
-      if (data.length <= 480000) break
-    }
-    if (data.length > 480000 || !data.startsWith('data:image/webp'))
-      throw Error('Choose a smaller photo or try Chrome.')
+    const data = await compressPhoto(file)
     if (gen !== generation) return
     attached = data
     $('#preview').innerHTML =
@@ -691,7 +792,8 @@ document.addEventListener('change', async (e) => {
   } catch (err) {
     toast(err.message)
   } finally {
-    publish.disabled = false
+    preview.removeAttribute('aria-busy')
+    publish.disabled = attach.disabled = false
     e.target.value = ''
   }
 })
@@ -717,7 +819,7 @@ function showMembers() {
       )
       .map(
         (m) =>
-          `<button data-act="student" data-user="${m.id}" class="student"><div><strong>${esc(m.legal_name)}</strong><small>${esc(m.email)}</small></div><small>${!m.active ? 'Suspended' : m.temporary ? 'Invited' : 'Active'}</small>${ic('ChevronRight', 18)}</button>`,
+          `<button data-act="student" data-user="${m.id}" class="student"><div><strong>${esc(m.legal_name)}</strong><small>${esc(m.email)}</small></div><small>${!m.active ? 'Suspended' : m.temporary ? (Date.parse(m.valid_until) <= Date.now() ? 'Expired' : 'Invited') : 'Active'}</small>${ic('ChevronRight', 18)}</button>`,
       )
       .join('') || empty('UsersRound', 'No alumni found')
 }
@@ -738,19 +840,35 @@ async function save(id, d, f) {
     if (!d.body.trim() && !attached)
       throw Error('Write something or add a photo.')
     const gen = generation
-    await api('write', {
-      body: d.body,
-      image: attached,
-      room: view === 'chat' ? room : null,
-      parent: view === 'thread' ? focusPost : null,
-    })
+    const textarea = f.querySelector('textarea'),
+      fileButton = f.querySelector('[data-act="attach"]')
+    const clearPhoto = f.querySelector('[data-act=clear]')
+    if (clearPhoto) clearPhoto.disabled = true
+    textarea.readOnly = fileButton.disabled = true
+    let sent
+    try {
+      sent = await api('write', {
+        body: d.body,
+        image: attached,
+        room: view === 'chat' ? room : null,
+        parent: view === 'thread' ? focusPost : null,
+      })
+    } finally {
+      textarea.readOnly = fileButton.disabled = false
+      if (clearPhoto) clearPhoto.disabled = false
+    }
     if (gen !== generation) return
+    if (attached) pictures.put(sent.id, attached, sent.expires)
     f.reset()
     attached = null
     $('#preview').innerHTML = ''
     $('#count').textContent = ''
-    if (view === 'thread') await navigate('thread')
-    else await refresh()
+    try {
+      if (view === 'thread') await navigate('thread')
+      else await refresh()
+    } catch {
+      toast('Sent. Refresh to see the latest posts.')
+    }
   } else if (id === 'search') {
     search = d.query.trim()
     await navigate('explore')
@@ -781,10 +899,26 @@ async function interact(a, el) {
     a === 'thread' ||
     a === 'compose'
   ) {
+    if (
+      a === 'nav' &&
+      view === el.dataset.view &&
+      $('#items') &&
+      !$('#items .error')
+    ) {
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+      if (view === 'home' || view === 'chat') return refresh()
+    }
     if (a === 'room') room = id
-    if (a === 'thread') focusPost = id
+    if (a === 'thread') {
+      focusPost = id
+      history.replaceState(null, '', location.pathname + '#post-' + id)
+    }
     if (a === 'reload') {
-      info = await api('info')
+      if ($('#items') && ['home', 'chat'].includes(view)) return refresh()
+      const gen = generation
+      const updated = await api('info')
+      if (gen !== generation) return
+      info = updated
     }
     if (a === 'compose' && view === 'home') window.scrollTo(0, 0)
     else
@@ -799,25 +933,28 @@ async function interact(a, el) {
                 ? 'thread'
                 : el.dataset.view,
       )
-    if (a === 'compose') $('#composer textarea').focus()
+    if (a === 'compose') $('#composer textarea')?.focus()
   } else if (a === 'theme') {
     close()
-    localStorage.theme = document.body.classList.toggle('dark')
-      ? 'dark'
-      : 'light'
+    const theme = document.body.classList.toggle('dark') ? 'dark' : 'light'
+    try {
+      localStorage.theme = theme
+    } catch {}
     $('.rail [data-act="theme"]').innerHTML =
-      ic(localStorage.theme === 'dark' ? 'Sun' : 'Moon') +
-      '<span>Appearance</span>'
+      ic(theme === 'dark' ? 'Sun' : 'Moon') + '<span>Appearance</span>'
   } else if (a === 'menu')
     pop(
       'Menu',
       btn('theme', 'Moon', 'Change appearance', 'wide') +
+        btn('security', 'Fingerprint', 'Account security', 'wide') +
         btn('install', 'Download', 'Install app', 'wide') +
         btn('logout', 'LogOut', 'Sign out', 'wide'),
     )
   else if (a === 'person') {
     if (el.dataset.user === me.id) return navigate('profile')
+    const gen = generation
     const target = (await api('person', { id: el.dataset.user })).person
+    if (gen !== generation) return
     if (!target) throw Error('This profile is unavailable.')
     selected = target
     await navigate('person')
@@ -830,6 +967,8 @@ async function interact(a, el) {
     const on = !el.classList.contains('on'),
       item = rows.find((r) => r.id === id)
     await api('react', { id, kind: a, on })
+    stamp = null
+    if (!el.isConnected) return
     el.classList.toggle('on', on)
     el.classList.toggle(a, on)
     el.setAttribute('aria-pressed', on)
@@ -844,40 +983,61 @@ async function interact(a, el) {
       toast(on ? 'Bookmarked' : 'Bookmark removed')
       if (view === 'saved') await refresh()
     }
-    if (a === 'repost')
+    if (a === 'repost') {
       toast(on ? 'Reposted to your profile' : 'Repost removed')
+      if (view === 'profile' && !on) await refresh()
+    }
   } else if (a === 'remove') {
     if (confirm('Delete this item and its replies?')) {
       await api('remove', { id })
+      pictures.remove(id)
       if (view === 'thread' && id === focusPost) await navigate('home')
       else await refresh()
     }
   } else if (a === 'zoom') {
-    const src = el.querySelector('img').getAttribute('src')
-    if (src)
+    const img = el.querySelector('img')
+    const src = img.getAttribute('src') || (await showPhoto(img))
+    if (src && el.isConnected)
       pop('Photo', '<img class="full" alt="Full photo" src="' + esc(src) + '">')
   } else if (a === 'share') {
     const url = location.origin + '/#post-' + id
-    if (navigator.share)
-      await navigator
-        .share({ title: 'CoAE X · Alumni post', url })
-        .catch(() => {})
-    else {
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'XCoAE · Alumni post', url })
+        return
+      } catch (err) {
+        if (err.name === 'AbortError') return
+      }
+    }
+    try {
       await navigator.clipboard.writeText(url)
       toast('Private link copied')
+    } catch {
+      pop(
+        'Private post link',
+        field('Copy link', 'url', 'text', url, 'readonly'),
+      )
+      $('dialog input').select()
     }
   } else if (a === 'download') {
     const article = el.closest('article'),
       img = article.querySelector('img'),
       link = document.createElement('a')
-    link.download = 'CoAE-X-' + id + (img ? '.webp' : '.txt')
     link.href = img
-      ? img.getAttribute('src') || (await api('image', { id })).image
+      ? img.getAttribute('src') || (await pictures.get(id))
       : URL.createObjectURL(
           new Blob([article.querySelector('.body').textContent], {
             type: 'text/plain',
           }),
         )
+    link.download =
+      'XCoAE-' +
+      id +
+      (img
+        ? link.href.startsWith('data:image/jpeg')
+          ? '.jpg'
+          : '.webp'
+        : '.txt')
     link.click()
     if (!img) setTimeout(() => URL.revokeObjectURL(link.href), 1500)
   } else if (a === 'editProfile')
@@ -885,16 +1045,7 @@ async function interact(a, el) {
       'Edit profile',
       `<form id="editProfile">${field('Display name', 'display', 'text', me.display, 'required maxlength="48"')}<label>Bio<textarea name="bio" rows="3" maxlength="160">${esc(me.bio)}</textarea></label>${submit('Save profile')}</form>`,
     )
-  else if (a === 'security')
-    pop(
-      'Account security',
-      '<p>' +
-        esc(me.email) +
-        '</p>' +
-        $('#keyList').innerHTML +
-        btn('addKey', 'Fingerprint', 'Add passkey', 'wide outline') +
-        btn('change', 'KeyRound', 'Change password', 'wide'),
-    )
+  else if (a === 'security') await security()
   else if (a === 'change')
     pop(
       'Change password',
@@ -907,8 +1058,8 @@ async function interact(a, el) {
     )
   else if (a === 'forget' && confirm('Remove this passkey?')) {
     await api('forget', { id: el.dataset.key })
-    close()
-    await navigate('profile')
+    keys.clear()
+    await security()
   } else if (a === 'policy')
     pop(
       'Content expiry',
@@ -945,7 +1096,40 @@ async function interact(a, el) {
     await navigate('manage')
     if (!data.temp) toast('Updated')
   } else if (a === 'copy') {
-    await navigator.clipboard.writeText($('#credentials').textContent)
+    try {
+      await navigator.clipboard.writeText($('#credentials').textContent)
+    } catch {
+      const r = document.createRange()
+      r.selectNodeContents($('#credentials'))
+      const sel = getSelection()
+      sel.removeAllRanges()
+      sel.addRange(r)
+      throw Error('Copy the selected sign-in details manually.')
+    }
     el.textContent = 'Copied'
   }
+}
+
+function confirmPassword() {
+  pop(
+    'Confirm your password',
+    '<p>Confirm your identity to manage passkeys. You can stay signed in.</p><form id="reauth">' +
+      pass() +
+      submit('Continue') +
+      '</form>',
+  )
+}
+async function security() {
+  const gen = generation
+  const data = await api('keys')
+  if (gen !== generation) return
+  pop(
+    'Account security',
+    `<p>${esc(me.email)}</p><h3>Passkeys</h3>
+   <p>Sign in with your fingerprint, face or device PIN on ${esc(location.hostname)}.</p>
+   ${data.keys.map((k, i) => `<div class="row between keyrow">Passkey ${i + 1} · ${new Date(k.added).toLocaleDateString()}${ib('forget', 'Trash2', 'Remove passkey', 'danger', 'data-key="' + esc(k.id) + '"')}</div>`).join('')}
+   ${keys.supported() ? btn('addKey', 'Fingerprint', 'Add passkey', 'wide outline') : '<p>Open this site in a passkey-enabled browser to add a key.</p>'}
+   ${btn('change', 'KeyRound', 'Change password', 'wide')}`,
+  )
+  if (data.recent && data.keys.length < 10) keys.prepare()
 }
