@@ -1,3 +1,4 @@
+import { pageStore } from './lib/pages.js'
 import { passkeys } from './lib/passkeys.js'
 import { photoStore, compressPhoto } from './lib/photos.js'
 import {
@@ -45,7 +46,12 @@ import {
   BadgeCheck,
   Fingerprint,
   ChevronRight,
-  Hash,
+  Settings,
+  Reply,
+  Camera,
+  AtSign,
+  Cake,
+  ChevronDown,
 } from 'lucide'
 const icons = {
   House,
@@ -91,7 +97,12 @@ const icons = {
   BadgeCheck,
   Fingerprint,
   ChevronRight,
-  Hash,
+  Settings,
+  Reply,
+  Camera,
+  AtSign,
+  Cake,
+  ChevronDown,
 }
 const $ = (s) => document.querySelector(s),
   all = (s) => [...document.querySelectorAll(s)],
@@ -140,6 +151,16 @@ const ib = (act, icon, label, cl = '', attrs = '') =>
   )
 const keys = passkeys(api)
 const pictures = photoStore(api)
+const pages = pageStore(api)
+let initialRead,
+  latestSeen = 0,
+  firstPage = null,
+  startInfo = null,
+  quoted = null,
+  original = null,
+  chatPolling = false,
+  lastType = 0,
+  prevView = 'home'
 const brand = `<div class="brand"><img src="/icon-192.png" alt="">XCoAE</div>`
 const field = (
   label,
@@ -198,7 +219,10 @@ function close() {
 dialog.onclose = () => {
   if (!dialog.open) dialog.innerHTML = ''
 }
+let sessionEpoch = 0,
+  signingOut = false
 async function api(action, args = {}) {
+  const epoch = sessionEpoch
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 25000)
   let res
@@ -223,16 +247,39 @@ async function api(action, args = {}) {
   const data = await res
     .json()
     .catch(() => ({ error: 'Connection interrupted. Please retry.' }))
-  if (res.status === 401 && me) login()
+  if (epoch !== sessionEpoch) throw Error('Session changed.')
+  if (res.status === 401 && me && !signingOut) login()
   if (data.error || !res.ok)
     throw Object.assign(Error(data.error || 'Please try again.'), {
       status: res.status,
     })
+  if (['react', 'write', 'remove', 'revise'].includes(action)) {
+    pages.changed(action, args, data)
+    if (!loading) ++loadNumber
+  }
+  if (
+    [
+      'profile',
+      'portrait',
+      'edit',
+      'invite',
+      'active',
+      'destroy',
+      'reset',
+    ].includes(action)
+  )
+    pages.clear()
   return data
 }
 function login() {
+  sessionEpoch++
+  resetExtras()
+  firstPage = startInfo = null
   keys.clear()
   pictures.clear()
+  pages.clear()
+  directoryPeople = []
+  directorySearch = ''
   observer.disconnect()
   clearTimeout(toastTimer)
   $('#toast').classList.remove('show')
@@ -256,12 +303,13 @@ function login() {
  <div class="signin"><div class="eyebrow">${ic(staff ? 'ShieldCheck' : 'GraduationCap', 20)} ${staff ? 'Administration' : 'Alumni portal'}</div>
  <h1>${staff ? 'Admin sign in' : 'Welcome back'}</h1>
  <p>${staff ? 'First time? Use your email and temporary password.' : 'Sign in to your alumni network.'}</p>
- <form id="login">${field('Email address', 'email', 'email', '', 'required autocomplete="username" inputmode="email" autocapitalize="none" maxlength="254"', 'Mail', 'you@example.com')}
+ <form id="login">${field('Email address', 'email', 'email', '', 'required autocomplete="username webauthn" inputmode="email" autocapitalize="none" maxlength="254"', 'Mail', 'you@example.com')}
  ${pass()}
  <div id="signError" class="error" role="alert" hidden></div>${submit('Sign in', 'ArrowRight')}</form>
  <div class="or">or</div>${btn('passkey', 'Fingerprint', 'Sign in with passkey', 'outline wide')}
  <div class="help">Need help signing in? ${btn('help', '', 'Get help', 'link')}</div></div>
- <footer>${ic('LockKeyhole', 15)} Private network · ${staff ? 'Staff' : 'Invited alumni'} only · v1.1</footer></section></div>`
+ <footer>${ic('LockKeyhole', 15)} Private network · ${staff ? 'Staff' : 'Invited alumni'} only · v1.2 Pro</footer></section></div>`
+  if (keys.supported()) keys.prepare(false)
   if (!keys.supported()) {
     $('.or').hidden = true
     $('[data-act="passkey"]').hidden = true
@@ -290,7 +338,12 @@ async function enter(user) {
     return
   }
   try {
-    document.body.classList.toggle('dark', localStorage.theme === 'dark')
+    document.body.classList.toggle(
+      'dark',
+      localStorage.theme
+        ? localStorage.theme === 'dark'
+        : matchMedia('(prefers-color-scheme: dark)').matches,
+    )
   } catch {}
   try {
     await shell()
@@ -337,7 +390,12 @@ async function authAction(a, el) {
     keys.clear()
     await enter(me)
   } else if (a === 'logout') {
-    await api('logout')
+    signingOut = true
+    try {
+      await api('logout')
+    } finally {
+      signingOut = false
+    }
     history.replaceState(null, '', location.pathname)
     login()
   } else if (a === 'close') close()
@@ -417,7 +475,10 @@ window.addEventListener('beforeinstallprompt', (e) => {
 if ('serviceWorker' in navigator)
   navigator.serviceWorker.register('/sw.js').catch(() => {})
 window.addEventListener('pageshow', (e) => {
-  if (e.persisted) location.reload()
+  if (e.persisted) {
+    login()
+    init()
+  }
 })
 function reconnect(message) {
   clearInterval(timer)
@@ -426,7 +487,9 @@ function reconnect(message) {
 }
 async function init() {
   try {
-    const data = await api('me')
+    const data = await api('start', { home: !location.hash })
+    firstPage = data.rows
+    startInfo = data.info
     if (!data.me || data.me.admin !== staff) return login()
     await enter(data.me)
   } catch (e) {
@@ -443,7 +506,10 @@ const navs = {
   profile: ['UserRound', 'Profile'],
   manage: ['ShieldCheck', 'Manage'],
   thread: ['MessageCircle', 'Discussion'],
-  person: ['UserRound', 'Alumni profile'],
+  person: ['UserRound', 'Profile'],
+  directory: ['UsersRound', 'Members'],
+  member: ['UserRound', 'Profile'],
+  alerts: ['Bell', 'Notifications'],
 }
 const avatar = (u) =>
   `<div class="avatar c${u.id?.charCodeAt?.(0) % 5 || 0}">${esc(
@@ -453,7 +519,7 @@ const avatar = (u) =>
       .slice(0, 2)
       .join('')
       .toUpperCase(),
-  )}</div>`
+  )}${u.portrait ? '<img alt="" data-portrait="' + esc(u.portrait) + '">' : ''}</div>`
 const when = (t) => {
   let n = Math.max(0, (Date.now() - Date.parse(t)) / 1000)
   return n < 60
@@ -484,17 +550,43 @@ const tabs = () =>
     .join('')
 async function shell() {
   const current = me
-  info = await api('info')
+  if (!startInfo && !staff && !location.hash) {
+    const data = await api('start', { home: true })
+    if (!data.me || data.me.id !== me?.id) return login()
+    firstPage = data.rows
+    startInfo = data.info
+  }
+  info = startInfo || (await api('info'))
+  startInfo = null
   if (!me || me !== current) return
   root.innerHTML = `<div class="layout"><aside class="rail">${brand}<nav>${tabs()}</nav>${btn('compose', 'PenLine', 'Post', 'primary wide postBtn', 'aria-label="Create a post"')}<div class="grow"></div>${btn('theme', document.body.classList.contains('dark') ? 'Sun' : 'Moon', 'Appearance', 'util')}${btn('logout', 'LogOut', 'Sign out', 'util')}</aside>
  <section class="stream"><header class="top"></header><div id="content"></div></section>
- <aside class="side"><div class="campus"></div><section><h3>XCoAE Alumni</h3><p>${info.total} alumni · Private network</p>${btn('nav', 'UsersRound', 'Find classmates', 'outline small', 'data-view="explore"')}</section><section><h3>Group chats</h3>${info.rooms
+ <aside class="side"><section><h3>XCoAE Alumni</h3><p>${info.total} alumni · Private network</p>${btn('nav', 'UsersRound', 'View members', 'outline small', 'data-view="directory"')}</section><section><h3>Group chats</h3>${info.rooms
    .slice(0, 5)
    .map((r) =>
-     btn('room', 'Hash', esc(r.name), 'channel', 'data-id="' + r.id + '"'),
+     btn(
+       'room',
+       'MessageCircle',
+       esc(r.name),
+       'channel',
+       'data-id="' + r.id + '"',
+     ),
    )
    .join('')}</section>
  <div class="note">${ic('Clock3', 17)} New posts and messages expire after ${info.hours} hours.</div>${btn('install', 'Download', 'Install app', 'link small')}</aside></div>`
+  startExtras()
+  // Warm the personal tab without delaying Home or decoding its photos.
+  if (!location.hash && !staff)
+    setTimeout(() => {
+      if (
+        me === current &&
+        !signingOut &&
+        !document.hidden &&
+        view === 'home' &&
+        !pages.peek('list', { author: me.id })
+      )
+        pages.fetchPage('list', { author: me.id }).catch(() => {})
+    }, 350)
   const id = Number(location.hash.slice(6))
   if (
     location.hash.startsWith('#post-') &&
@@ -504,11 +596,14 @@ async function shell() {
   ) {
     focusPost = id
     await navigate('thread')
-  } else await navigate(staff ? 'manage' : 'home')
+  } else
+    await navigate(
+      location.hash === '#alerts' ? 'alerts' : staff ? 'manage' : 'home',
+    )
 }
 function composer() {
-  return `<form id="composer"><div class="row">${avatar(me)}<textarea maxlength="${view === 'chat' ? 1000 : 2000}" aria-label="Write" name="body" placeholder="${view === 'chat' ? 'Message the group…' : view === 'thread' ? 'Post your reply…' : 'What’s happening?'}" rows="2"></textarea></div>
- <div id="preview"></div><div class="row tools"><input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden>${ib('attach', 'Image', 'Add photo')}<small id="count"></small><div class="grow"></div><button type="submit" class="primary">${view === 'chat' ? ic('Send', 18) + ' Send' : view === 'thread' ? 'Reply' : 'Post'}</button></div></form>`
+  return `<form id="composer"><div id="quoting" hidden></div><div class="row">${avatar(me)}<textarea maxlength="${view === 'chat' ? 1000 : 2000}" aria-label="Write" name="body" placeholder="${view === 'chat' ? 'Message the group…' : view === 'thread' ? 'Post your reply…' : 'What’s happening?'}" rows="2"></textarea></div>
+ <div id="suggest"></div><div id="preview"></div><div class="row tools"><input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden>${ib('attach', 'Image', 'Add photo')}${ib('mention', 'AtSign', 'Mention a member')}<small id="count"></small><div class="grow"></div><button type="submit" aria-label="${view === 'chat' ? 'Send message' : view === 'thread' ? 'Reply' : 'Post'}" class="primary">${view === 'chat' ? ic('Send', 18) + ' Send' : view === 'thread' ? 'Reply' : 'Post'}</button></div></form>`
 }
 function post(r, compact = false) {
   const id = r.id,
@@ -530,15 +625,20 @@ function post(r, compact = false) {
             ? ' aria-pressed="' + active + '"'
             : ''),
       )
-  return `<article data-item="${id}" data-exp="${Date.parse(r.expires)}"><div class="byline">${person({ ...r, id: r.author })}<small>· ${when(r.created)}</small><div class="grow"></div>${me.admin || r.author === me.id ? ib('remove', 'Trash2', 'Delete', 'muted', 'data-id="' + id + '"') : ''}</div>
- <div class="copy"><div class="body">${esc(r.body)}</div>${r.photo ? '<button class="picture waiting" aria-label="Open photo" data-act="zoom" data-id="' + id + '"><img decoding="async" data-photo="' + id + '" alt="Attached photo"></button>' : ''}
- <div class="actions">${compact ? '' : action('thread', 'MessageCircle', 'Replies', r.replies) + action('repost', 'Repeat2', 'Repost to profile', r.reposts)}${action('like', 'Heart', 'Like', r.likes)}${compact ? '' : action('bookmark', 'Bookmark', 'Bookmark') + action('share', 'Share', 'Share link')}${action('download', 'Download', 'Download')}</div></div></article>`
+  const mine = r.author === me.id,
+    chat = view === 'chat',
+    quote = r.quote && Date.parse(r.quote.expires) > Date.now() ? r.quote : null
+  return `<article class="${chat ? 'bubble ' + (mine ? 'outgoing' : 'incoming') : compact ? 'comment' : ''}" data-item="${id}" data-exp="${Date.parse(r.expires)}"><div class="byline">${person({ ...r, id: r.author })}<small>${chat ? new Date(r.created).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '· ' + when(r.created)}${r.edited ? ' · edited' : ''}</small><div class="grow"></div>${mine ? ib('revise', 'PenLine', 'Edit', 'muted', 'data-id="' + id + '"') : ''}${me.admin || r.author === me.id ? ib('remove', 'Trash2', 'Delete', 'muted', 'data-id="' + id + '"') : ''}</div>
+ <div class="copy">${quote ? '<blockquote data-until="' + Date.parse(quote.expires) + '"><b>' + esc(quote.display) + '</b>' + rich(quote.text || 'Photo') + '</blockquote>' : ''}<div class="body">${rich(r.body)}</div>${r.photo ? '<button class="picture waiting" aria-label="Open photo" data-act="zoom" data-id="' + id + '"><img decoding="async" data-photo="' + id + '" alt="Attached photo"></button>' : ''}
+ <div class="actions">${compact ? action('quote', 'Reply', 'Reply', 'Reply') : action('thread', 'MessageCircle', 'Replies', r.replies) + action('repost', 'Repeat2', 'Repost to profile', r.reposts)}${action('like', 'Heart', 'Like', r.likes)}${compact ? '' : action('bookmark', 'Bookmark', 'Bookmark') + action('share', 'Share', 'Share link')}${action('download', 'Download', 'Download')}</div></div></article>`
 }
 function draw() {
   const chat = view === 'chat',
     thread = view === 'thread'
   $('#items').innerHTML = rows.length
-    ? rows.map((r) => post(r, chat || thread)).join('')
+    ? (chat ? [...rows].reverse() : rows)
+        .map((r) => post(r, chat || thread))
+        .join('')
     : chat
       ? empty(
           'MessageCircle',
@@ -563,6 +663,7 @@ function draw() {
                   : '',
               )
   $('#more').hidden = !hasMore
+  paintFaces()
   photos()
 }
 async function showPhoto(img) {
@@ -620,23 +721,83 @@ function query() {
 let loadNumber = 0,
   loading = false,
   hasMore = false
-async function refresh(more = false, quiet = false) {
+function paintThread(item) {
+  original = item
+  $('#original').innerHTML = post(item)
+  $('#replyCount').textContent = item.replies
+  paintFaces()
+  photos()
+}
+async function refresh(more = false, quiet = false, revisit = false) {
   if ((quiet && loading) || (more && !rows.length)) return
   const gen = generation,
-    load = ++loadNumber
+    load = ++loadNumber,
+    args = query()
+  const thread = view === 'thread' && !more
+  if (thread) args.thread = true
+  const current = () => gen === generation && load === loadNumber
+  let painted = false
+  function render(result) {
+    if (!current()) return
+    if (thread) {
+      if (
+        !result.original ||
+        Date.parse(result.original.expires) <= Date.now()
+      ) {
+        original = null
+        $('#content').innerHTML = empty(
+          'Clock3',
+          'Post unavailable',
+          'This post may have been removed or expired.',
+        )
+        return
+      }
+      if (JSON.stringify(original) !== JSON.stringify(result.original))
+        paintThread(result.original)
+    }
+    const fresh = result.rows.filter((r) => Date.parse(r.expires) > Date.now())
+    if (!more) latestSeen = fresh[0]?.id || 0
+    hasMore = result.rows.length === 30
+    const key = JSON.stringify(fresh)
+    if ((quiet || painted) && stamp === key) return
+    stamp = key
+    rows = more ? [...rows, ...fresh] : fresh
+    const list = $('#items'),
+      height = list.scrollHeight,
+      top = list.scrollTop
+    draw()
+    if (view === 'chat') {
+      if (more) list.scrollTop += list.scrollHeight - height
+      else
+        list.scrollTop =
+          painted && height - top - list.clientHeight > 110
+            ? top
+            : list.scrollHeight
+    }
+    painted = true
+  }
   loading = true
   try {
-    const result = await api('list', {
-      ...query(),
-      ...(more ? { before: rows.at(-1).id } : {}),
-    })
-    if (gen !== generation || load !== loadNumber) return
-    hasMore = result.rows.length === 30
-    const key = JSON.stringify(result.rows)
-    if (quiet && stamp === key) return
-    stamp = key
-    rows = more ? [...rows, ...result.rows] : result.rows
-    draw()
+    if (view === 'home' && firstPage) {
+      const initial = { rows: firstPage }
+      firstPage = null
+      pages.put('list', {}, initial)
+      render(initial)
+      return
+    }
+    const hit = revisit && pages.peek('list', args)
+    if (hit) render(hit)
+    const request = more
+      ? api('list', { ...args, before: rows.at(-1).id })
+      : pages.fetchPage('list', args)
+    if (painted) {
+      // A background check must not hold down a tab or block posting.
+      request.then(render).catch(() => {
+        if (current()) toast('Could not refresh. Showing recent posts.')
+      })
+      return
+    }
+    render(await request)
   } finally {
     if (load === loadNumber) loading = false
   }
@@ -660,75 +821,137 @@ async function openView(next) {
   clearInterval(timer)
   observer.disconnect()
   const gen = ++generation
+  const from = view
+  const openedPost =
+    next === 'thread' &&
+    (rows.find((r) => r.id === focusPost) ||
+      (original?.id === focusPost && original))
+  ++loadNumber
+  loading = false
   if (next !== 'thread' && location.hash)
     history.replaceState(null, '', location.pathname)
   rows = []
   attached = null
   stamp = null
+  if (next === 'person' || next === 'thread') {
+    if (!['person', 'thread'].includes(view)) prevView = view || 'home'
+  }
+  quoted = original = null
+  clearTimeout(mentionTimer)
+  hasMore = false
   view = next
+  $('.stream').dataset.view = view
   all('nav button').forEach((b) => {
     b.classList.toggle('current', b.dataset.view === view)
     if (b.dataset.view === view) b.setAttribute('aria-current', 'page')
     else b.removeAttribute('aria-current')
   })
   $('.top').innerHTML =
-    `<div class="row">${['person', 'thread'].includes(view) ? ib('nav', 'ArrowLeft', 'Home', '', 'data-view="home"') : '<img alt="XCoAE" src="/icon-192.png">'}<h2>${navs[view][1]}</h2></div><div class="row">${ib('reload', 'RefreshCw', 'Refresh')}${ib('menu', 'Menu', 'Menu', 'mobile')}</div>`
+    `<div class="row">${['person', 'thread', 'alerts', 'directory', 'member'].includes(view) ? ib('nav', 'ArrowLeft', 'Back', '', 'data-view="' + (view === 'member' ? 'directory' : ['person', 'thread'].includes(view) ? prevView : 'home') + '"') : '<img alt="XCoAE" src="/icon-192.png">'}<h2>${navs[view][1]}</h2></div>
+  <div class="row">${ib('nav', 'UsersRound', 'Members', '', 'data-view="directory"')}${ib('nav', 'Bell', 'Notifications', 'bell', 'data-view="alerts"')}${ib('reload', 'RefreshCw', 'Refresh')}${ib('menu', view === 'profile' ? 'Settings' : 'Menu', view === 'profile' ? 'Settings' : 'Menu')}</div>`
+  unread()
   $('#content').innerHTML = '<div class="pending"></div>'
   window.scrollTo(0, 0)
   if (view === 'manage') return management(gen)
   let before = ''
   if (view === 'home') before = composer()
-  if (view === 'chat')
-    before = `<div class="rooms">${info.rooms.map((r) => btn('room', 'Hash', esc(r.name), room === r.id ? 'current' : '', 'data-id="' + r.id + '"')).join('')}</div>${composer()}`
+  if (view === 'directory')
+    return directory(
+      gen,
+      from === 'member' || from === 'directory' ? directorySearch : '',
+    )
+  if (view === 'member') return memberCard(gen)
+  if (view === 'alerts') return inbox(gen)
+  if (view === 'chat') {
+    const group = info.rooms.find((x) => x.id === room) || info.rooms[0]
+    room = group.id
+    before = `<div class="chatHead"><button data-act="group"><span class="groupLogo">${ic('UsersRound')}</span><div><b>${esc(group.name)}</b><small id="typing" aria-live="polite">Group info · ${info.total} alumni</small></div></button>${ib('rooms', 'ChevronDown', 'Switch group')}${ib('notifications', 'Bell', 'Group notifications')}</div>`
+    api('group', { room })
+      .then((g) => {
+        if (gen === generation && g.logo) logo(g.logo)
+      })
+      .catch(() => {})
+  }
   if (view === 'explore') {
-    const result = await api('people', { search })
-    if (gen !== generation) return
-    people = result.people
-    before = `<form id="search" class="row"><span class="input">${ic('Search')}<input name="query" maxlength="80" placeholder="Search alumni, batches and posts" value="${esc(search)}" aria-label="Search"></span><button type="submit" class="primary">Search</button></form><h3 class="section">People</h3><div class="people">${people.map(person).join('') || '<p>No alumni found.</p>'}</div><h3 class="section">Posts</h3>`
+    before = `<form id="search" class="row"><span class="input">${ic('Search')}<input name="query" maxlength="80" placeholder="Search alumni, batches and posts" value="${esc(search)}" aria-label="Search"></span><button type="submit" class="primary">Search</button></form><h3 class="section">People</h3><div class="people"></div><h3 class="section">Posts</h3>`
   }
   if (view === 'thread') {
-    const r = await api('list', { id: focusPost })
-    if (gen !== generation) return
-    if (!r.rows.length) {
-      $('#content').innerHTML = empty(
-        'Clock3',
-        'Post unavailable',
-        'This post may have been removed or expired.',
-      )
-      return
-    }
-    before = '<div id="original">' + post(r.rows[0]) + '</div>' + composer()
+    before =
+      '<div id="original"></div><h3 class="section">Replies <span id="replyCount"></span></h3>' +
+      composer()
   }
   if (view === 'profile' || view === 'person') {
     const self = view === 'profile',
       u = self ? me : selected
 
     if (gen !== generation) return
-    before = `<div class="cover"></div><section class="profile">${avatar(u)}<h2>${esc(u.display)} ${badge(u)}</h2><small>${esc(u.batch)}</small><p>${esc(u.bio)}</p>
+    before = `<section class="profile"><div class="faceEdit">${avatar(u)}${self ? ib('portrait', 'Camera', 'Change profile picture', 'primary') : ''}</div><h2>${esc(u.display)} ${badge(u)}</h2><small>${esc(u.batch)}</small><p>${esc(u.bio)}</p>${self ? '<details><summary>Private details</summary>' + esc(u.email) + '<br>' + esc(u.phone || 'No phone number') + '<br>' + esc(u.dob || 'No birthday set') + '</details>' : ''}
   ${self ? `<div class="row wrap">${btn('editProfile', 'PenLine', 'Edit profile', 'outline small')}${btn('security', 'KeyRound', 'Security', 'outline small')}${btn('logout', 'LogOut', 'Sign out', 'small')}</div>` : ''}</section><h3 class="section">Posts & reposts</h3>`
   }
   $('#content').innerHTML =
     before +
     '<div id="items"><div class="pending"></div></div><div class="center"><button id="more" data-act="more" hidden>Load older posts</button></div>'
-  await refresh()
-  if (['home', 'chat'].includes(view) && generation === gen)
+  if (view === 'chat') {
+    const list = $('#items'),
+      older = $('#more').parentElement
+    list.before(older)
+    $('#more').textContent = 'Earlier messages'
+    list.insertAdjacentHTML('afterend', composer())
+  }
+  paintFaces()
+  if (
+    view === 'thread' &&
+    openedPost &&
+    Date.parse(openedPost.expires) > Date.now()
+  )
+    paintThread(openedPost)
+  if (view === 'explore') {
+    const args = { search, offset: 0 }
+    const paint = (data) => {
+      if (gen !== generation) return
+      people = data.people
+      $('.people').innerHTML =
+        people.map(person).join('') || '<p>No alumni found.</p>'
+      paintFaces()
+    }
+    const cached = pages.peek('people', args)
+    if (cached) paint(cached)
+    pages
+      .fetchPage('people', args)
+      .then(paint)
+      .catch(() => {
+        if (gen === generation && !cached)
+          $('.people').textContent = 'Could not load members.'
+      })
+  }
+  initialRead = refresh(false, false, true)
+  await initialRead
+  let tick = 0
+  if (['home', 'chat'].includes(view) && gen === generation)
     timer = setInterval(
       () => {
         if (
-          !document.hidden &&
-          rows.length <= 30 &&
-          !document.querySelector('article [aria-busy]') &&
-          !dialog.open &&
-          window.scrollY < 100
+          document.hidden ||
+          dialog.open ||
+          loading ||
+          $('article [aria-busy]') ||
+          $('#composer [aria-busy]')
         )
-          refresh(false, true).catch(() => {})
+          return
+        if (view === 'chat' || window.scrollY < 100) {
+          if (view === 'home' && ++tick % 6 === 0 && rows.length <= 30)
+            refresh(false, true).catch(() => {})
+          else pulse(gen).catch(() => {})
+        }
       },
-      view === 'chat' ? 8500 : 60000,
+      view === 'chat' ? 2800 : 10500,
     )
 }
 setInterval(() => {
   if (!me) return
   pictures.prune()
+  for (const el of all('blockquote[data-until]'))
+    if (+el.dataset.until <= Date.now()) el.remove()
   for (const el of all('[data-exp]'))
     if (+el.dataset.exp <= Date.now()) {
       if (el.closest('#original')) {
@@ -766,8 +989,24 @@ document.addEventListener('visibilitychange', async () => {
   }
 })
 document.addEventListener('input', (e) => {
+  if (view === 'chat' && e.target.matches('#composer textarea')) {
+    e.target.style.height = 'auto'
+    e.target.style.height =
+      Math.min(140, Math.max(44, e.target.scrollHeight)) + 'px'
+  }
   if (e.target.matches('#composer textarea'))
     $('#count').textContent = e.target.value.length + ' / ' + e.target.maxLength
+  if (e.target.matches('#composer textarea,#revise textarea'))
+    suggestNames(e.target)
+  if (
+    e.target.matches('#composer textarea') &&
+    view === 'chat' &&
+    e.target.value.trim() &&
+    Date.now() - lastType > 3200
+  ) {
+    lastType = Date.now()
+    api('typing', { room }).catch(() => {})
+  }
   if (e.target.id === 'memberSearch') showMembers()
 })
 document.addEventListener('change', async (e) => {
@@ -836,44 +1075,108 @@ function credentials(email, temp) {
   )
 }
 async function save(id, d, f) {
+  if (await extraSave(id, d, f)) return
   if (id === 'composer') {
     if (!d.body.trim() && !attached)
       throw Error('Write something or add a photo.')
     const gen = generation
+    if (loading && !rows.length) {
+      const pending = initialRead
+      if (pending) await pending
+      if (gen !== generation) return
+    }
     const textarea = f.querySelector('textarea'),
       fileButton = f.querySelector('[data-act="attach"]')
     const clearPhoto = f.querySelector('[data-act=clear]')
     if (clearPhoto) clearPhoto.disabled = true
     textarea.readOnly = fileButton.disabled = true
     let sent
+    const fingerprint = JSON.stringify([d.body, quoted?.id, attached])
+    if (f.last !== fingerprint) {
+      f.last = fingerprint
+      f.sendKey = crypto.randomUUID()
+    }
+    const sending = document.createElement('div')
+    sending.className = 'sendingPost'
+    sending.setAttribute('role', 'status')
+    sending.innerHTML =
+      '<strong>' +
+      esc(me.display) +
+      '</strong><small>Sending…</small><p>' +
+      esc(d.body.trim() || 'Photo') +
+      '</p>'
+    if (view !== 'chat') {
+      $('#items').before(sending)
+      f.classList.add('sending')
+    }
     try {
       sent = await api('write', {
-        body: d.body,
+        body: encodeMentions(f, d.body),
+        quoted: quoted?.id,
+        requestId: f.sendKey,
         image: attached,
         room: view === 'chat' ? room : null,
         parent: view === 'thread' ? focusPost : null,
       })
     } finally {
+      sending.remove()
+      f.classList.remove('sending')
       textarea.readOnly = fileButton.disabled = false
       if (clearPhoto) clearPhoto.disabled = false
     }
     if (gen !== generation) return
     if (attached) pictures.put(sent.id, attached, sent.expires)
     f.reset()
+    textarea.style.height = ''
+    delete f.last
+    f.tags = null
+    clearQuote()
+    $('#suggest').innerHTML = ''
     attached = null
     $('#preview').innerHTML = ''
     $('#count').textContent = ''
-    try {
-      if (view === 'thread') await navigate('thread')
-      else await refresh()
-    } catch {
-      toast('Sent. Refresh to see the latest posts.')
+    ++loadNumber
+    loading = false
+    stamp = null
+    rows = [sent, ...rows.filter((x) => x.id !== sent.id)].sort(
+      (a, b) => b.id - a.id,
+    )
+    if (view === 'thread' && original) {
+      $('#replyCount').textContent = ++original.replies
+      $('#original [data-act=thread] span').textContent = original.replies
     }
+    const list = $('#items')
+    if (
+      list.querySelector('.pending') ||
+      list.querySelector('.empty') ||
+      list.querySelector('[data-item="' + sent.id + '"]')
+    )
+      draw()
+    else {
+      list.insertAdjacentHTML(
+        view === 'chat' ? 'beforeend' : 'afterbegin',
+        post(sent, view !== 'home'),
+      )
+      photos()
+      paintFaces()
+    }
+    if (view === 'chat') list.scrollTop = list.scrollHeight
+    else if (view === 'thread')
+      list.firstElementChild?.scrollIntoView({ block: 'nearest' })
   } else if (id === 'search') {
     search = d.query.trim()
     await navigate('explore')
   } else if (id === 'editProfile') {
-    me = (await api('profile', d)).me
+    const oldEmail = me.email,
+      oldDisplay = me.display
+    me = (
+      await api('profile', {
+        ...d,
+        showPhone: !!d.showPhone,
+        showDob: !!d.showDob,
+      })
+    ).me
+    if (me.email !== oldEmail || me.display !== oldDisplay) keys.updateLabel(me)
     close()
     await navigate('profile')
   } else if (id === 'invite' || id === 'edit') {
@@ -890,6 +1193,7 @@ async function save(id, d, f) {
   }
 }
 async function interact(a, el) {
+  if (await extraAction(a, el)) return
   const id = Number(el.dataset.id),
     u = members.find((m) => m.id === el.dataset.user)
   if (
@@ -908,13 +1212,18 @@ async function interact(a, el) {
       window.scrollTo({ top: 0, behavior: 'smooth' })
       if (view === 'home' || view === 'chat') return refresh()
     }
-    if (a === 'room') room = id
+    if (a === 'room') {
+      room = id
+      close()
+    }
+    if (a === 'nav' && dialog.open) close()
     if (a === 'thread') {
       focusPost = id
       history.replaceState(null, '', location.pathname + '#post-' + id)
     }
     if (a === 'reload') {
       if ($('#items') && ['home', 'chat'].includes(view)) return refresh()
+      if (view === 'directory' || view === 'member') return navigate(view)
       const gen = generation
       const updated = await api('info')
       if (gen !== generation) return
@@ -942,15 +1251,12 @@ async function interact(a, el) {
     } catch {}
     $('.rail [data-act="theme"]').innerHTML =
       ic(theme === 'dark' ? 'Sun' : 'Moon') + '<span>Appearance</span>'
-  } else if (a === 'menu')
-    pop(
-      'Menu',
-      btn('theme', 'Moon', 'Change appearance', 'wide') +
-        btn('security', 'Fingerprint', 'Account security', 'wide') +
-        btn('install', 'Download', 'Install app', 'wide') +
-        btn('logout', 'LogOut', 'Sign out', 'wide'),
-    )
-  else if (a === 'person') {
+  } else if (a === 'menu') settings()
+  else if (a === 'memberCard') {
+    selected = directoryPeople.find((u) => u.id === el.dataset.user)
+    if (selected) await navigate('member')
+  } else if (a === 'person') {
+    close()
     if (el.dataset.user === me.id) return navigate('profile')
     const gen = generation
     const target = (await api('person', { id: el.dataset.user })).person
@@ -965,7 +1271,7 @@ async function interact(a, el) {
     $('#preview').innerHTML = ''
   } else if (['like', 'bookmark', 'repost'].includes(a)) {
     const on = !el.classList.contains('on'),
-      item = rows.find((r) => r.id === id)
+      item = rows.find((r) => r.id === id) || original
     await api('react', { id, kind: a, on })
     stamp = null
     if (!el.isConnected) return
@@ -992,6 +1298,7 @@ async function interact(a, el) {
       await api('remove', { id })
       pictures.remove(id)
       if (view === 'thread' && id === focusPost) await navigate('home')
+      else if (view === 'thread') await navigate('thread')
       else await refresh()
     }
   } else if (a === 'zoom') {
@@ -1021,7 +1328,7 @@ async function interact(a, el) {
     }
   } else if (a === 'download') {
     const article = el.closest('article'),
-      img = article.querySelector('img'),
+      img = article.querySelector('img[data-photo]'),
       link = document.createElement('a')
     link.href = img
       ? img.getAttribute('src') || (await pictures.get(id))
@@ -1040,11 +1347,7 @@ async function interact(a, el) {
         : '.txt')
     link.click()
     if (!img) setTimeout(() => URL.revokeObjectURL(link.href), 1500)
-  } else if (a === 'editProfile')
-    pop(
-      'Edit profile',
-      `<form id="editProfile">${field('Display name', 'display', 'text', me.display, 'required maxlength="48"')}<label>Bio<textarea name="bio" rows="3" maxlength="160">${esc(me.bio)}</textarea></label>${submit('Save profile')}</form>`,
-    )
+  } else if (a === 'editProfile') editProfile()
   else if (a === 'security') await security()
   else if (a === 'change')
     pop(
@@ -1132,4 +1435,672 @@ async function security() {
    ${btn('change', 'KeyRound', 'Change password', 'wide')}`,
   )
   if (data.recent && data.keys.length < 10) keys.prepare()
+  else keys.clear()
 }
+
+// Profile photos are fetched in batches separately from text.
+const faces = new Map(),
+  pendingFaces = new Set()
+let mentionTimer,
+  alertTimer,
+  alerts = [],
+  birthdays = [],
+  unreadCount = 0,
+  seen = ''
+function resetExtras() {
+  clearInterval(alertTimer)
+  clearTimeout(mentionTimer)
+  faces.clear()
+  pendingFaces.clear()
+  alerts = []
+  birthdays = []
+  seen = ''
+  unreadCount = 0
+  quoted = original = null
+  prevView = 'home'
+}
+function paintFaces() {
+  const missing = new Set()
+  for (const img of all('img[data-portrait]:not([src])')) {
+    const key = img.dataset.portrait
+    if (faces.has(key)) {
+      img.src = faces.get(key)
+      img.onload = () => img.classList.add('ready')
+    } else if (!pendingFaces.has(key)) missing.add(key)
+  }
+  if (!missing.size) return
+  const ids = [...missing].slice(0, 32),
+    owner = me?.id
+  ids.forEach((k) => pendingFaces.add(k))
+  api('portraits', { ids })
+    .then(({ photos }) => {
+      if (me?.id !== owner) return
+      for (const p of photos) faces.set(p.revision, p.photo)
+      for (const key of ids)
+        if (!faces.has(key))
+          all('img[data-portrait="' + key + '"]').forEach((i) => i.remove())
+      paintFaces()
+      while (faces.size > 180) faces.delete(faces.keys().next().value)
+    })
+    .catch(() => {})
+    .finally(() => ids.forEach((k) => pendingFaces.delete(k)))
+}
+let directorySearch = '',
+  directoryPeople = [],
+  directoryRequest = 0
+async function directory(gen, term = '', more = false) {
+  const request = ++directoryRequest,
+    args = { search: term, offset: more ? directoryPeople.length : 0 }
+  if (!more) {
+    directorySearch = term
+    directoryPeople = []
+    $('#content').innerHTML =
+      `<form class="row" id="directory"><span class="input">${ic('Search', 18)}<input aria-label="Find members" name="filter" maxlength="80" placeholder="Search by name or batch" value="${esc(term)}"></span><button type="submit" class="primary">Find</button></form><div id="directoryList"><div class="pending"></div></div><div class="center">${btn('nextMembers', '', 'More members', 'outline', 'hidden')}</div>`
+  }
+  const current = () => gen === generation && request === directoryRequest
+  function paint(data) {
+    if (!current()) return
+    directoryPeople = more ? [...directoryPeople, ...data.people] : data.people
+    $('#directoryList').innerHTML =
+      directoryPeople
+        .map(
+          (u) =>
+            `<button class="member person" data-act="memberCard" data-user="${u.id}">${avatar(u)}<div>${label(u)}<small>${esc(u.bio)}</small></div>${ic('ChevronRight', 18)}</button>`,
+        )
+        .join('') || empty('UsersRound', 'No members found')
+    $('[data-act=nextMembers]').hidden = data.people.length < 100
+    paintFaces()
+  }
+  const hit = !more && pages.peek('people', args)
+  if (hit) paint(hit)
+  try {
+    paint(await pages.fetchPage('people', args))
+  } catch (e) {
+    if (current() && !hit) throw e
+  }
+}
+async function memberCard(gen) {
+  const user = selected
+  function paint(u, pending) {
+    const value = (v) => (pending ? '…' : esc(v || 'Not shared'))
+    const date =
+      u.dob &&
+      new Date(u.dob + 'T00:00:00Z').toLocaleDateString('en-IN', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+        timeZone: 'UTC',
+      })
+    $('#content').innerHTML =
+      `<section class="profile memberCard">${avatar(u)}<h2>${esc(u.display)}</h2><dl><dt>Bio</dt><dd>${esc(u.bio || 'No bio yet')}</dd><dt>Phone number</dt><dd>${value(u.phone)}</dd><dt>Date of birth</dt><dd>${value(date)}</dd></dl></section>`
+    paintFaces()
+  }
+  paint(user, true)
+  const { member } = await api('memberCard', { id: user.id })
+  if (gen !== generation) return
+  if (!member)
+    $('#content').innerHTML = empty('UserRound', 'Member unavailable')
+  else paint(member, false)
+}
+function settings() {
+  pop(
+    'Settings',
+    `<div class="settingList">${btn('editProfile', 'PenLine', 'Edit profile')}${btn('portrait', 'Camera', 'Profile photo')}${btn('security', 'Fingerprint', 'Security & passkeys')}${btn('notifications', 'Bell', 'Notifications')}${btn('theme', 'Moon', 'Change appearance')}${btn('install', 'Download', 'Install app')}${btn('logout', 'LogOut', 'Sign out', 'danger')}</div><small>XCoAE 1.2 Pro</small>`,
+  )
+}
+function editProfile() {
+  pop(
+    'Edit profile',
+    `<form id="editProfile">${field('Display name', 'display', 'text', me.display, 'required maxlength="48"')}<label>Bio<textarea name="bio" rows="2" maxlength="160">${esc(me.bio)}</textarea></label><small>Your sign-in email stays private. Choose what other signed-in members can see.</small>${field('Date of birth', 'dob', 'date', me.dob, me.dob ? 'required' : '')}${field('Phone', 'phone', 'tel', me.phone, 'maxlength="24"')}<label class="toggle">Show my phone number to members<input type="checkbox" name="showPhone" ${me.showPhone ? 'checked' : ''}></label><label class="toggle">Show my full date of birth to members<input type="checkbox" name="showDob" ${me.showDob ? 'checked' : ''}></label>${field('Sign-in email', 'email', 'email', me.email)}<div hidden id="confirmEmail">${pass('Confirm password for new email', 'current')}</div>${submit('Save profile')}</form>`,
+  )
+  const input = $('#editProfile [name=email]')
+  input.oninput = () => {
+    $('#confirmEmail').hidden = input.value.trim().toLowerCase() === me.email
+    $('#confirmEmail input').required = !$('#confirmEmail').hidden
+  }
+}
+const tokenPattern = /@([a-f0-9]{12}):([\p{L}\p{M}\p{N}_-]+)/gu
+function rich(text) {
+  return esc(text).replace(
+    tokenPattern,
+    (_, key, name) =>
+      '<button class="tag" data-act="tag" data-tag="' +
+      key +
+      '">@' +
+      name +
+      '</button>',
+  )
+}
+function encodeMentions(form, text) {
+  return text.replace(
+    /@([\p{L}\p{M}\p{N}_-]+)/gu,
+    (word, name) => form.tags?.get(name) || word,
+  )
+}
+function suggestNames(input) {
+  clearTimeout(mentionTimer)
+  const form = input.form,
+    box = form.querySelector('#suggest'),
+    end = input.selectionStart
+  const match = input.value.slice(0, end).match(/(?:^|\s)@([^\s@]{0,48})$/u)
+  box.innerHTML = ''
+  if (!match) return
+  const query = match[1]
+  mentionTimer = setTimeout(async () => {
+    try {
+      const { people } = await api('people', { search: query })
+      if (
+        !input.isConnected ||
+        end !== input.selectionStart ||
+        !input.value.slice(0, end).endsWith('@' + query)
+      )
+        return
+      form.matchesList = people.slice(0, 7)
+      form.range = [end - query.length - 1, end]
+      box.innerHTML =
+        form.matchesList
+          .map(
+            (u, i) =>
+              '<button type="button" class="person" data-act="pick" data-id="' +
+              i +
+              '">' +
+              avatar(u) +
+              '<div>' +
+              label(u) +
+              '</div></button>',
+          )
+          .join('') || '<small>No matching members</small>'
+      paintFaces()
+    } catch {
+      box.textContent = 'Could not load members.'
+    }
+  }, 160)
+}
+function clearQuote() {
+  quoted = null
+  const box = $('#quoting')
+  if (box) {
+    box.hidden = true
+    box.innerHTML = ''
+  }
+}
+function logo(src) {
+  $('.groupLogo').innerHTML = '<img alt="" src="' + esc(src) + '">'
+}
+async function pulse(gen) {
+  if (chatPolling) return
+  chatPolling = true
+  try {
+    const chat = view === 'chat',
+      visible = rows.slice(0, 30),
+      load = loadNumber
+    const result = await api(chat ? 'pulse' : 'updates', {
+      room,
+      after: latestSeen,
+      visible: visible.map((r) => r.id),
+    })
+    if (load !== loadNumber || gen !== generation || !$('#items')) return
+    const changed = visible.some(
+      (r) =>
+        !(r.id in result.visible) ||
+        (Date.parse(result.visible[r.id]) || 0) !== (Date.parse(r.edited) || 0),
+    )
+    if (changed) {
+      const pos = $('#items').scrollTop
+      const page = await api('list', query())
+      if (load !== loadNumber || gen !== generation) return
+      const last = page.rows.at(-1)?.id
+      rows =
+        page.rows.length === 30
+          ? [...page.rows, ...rows.filter((r) => r.id < last)]
+          : page.rows
+      hasMore = page.rows.length === 30 && hasMore
+      latestSeen = rows[0]?.id || 0
+      pages.put('list', query(), { rows: rows.slice(0, 30) })
+      draw()
+      if (chat) $('#items').scrollTop = pos
+      return
+    }
+    if (result.rows.length) latestSeen = result.rows[0].id
+    if (chat)
+      $('#typing').textContent = result.typing.length
+        ? result.typing.join(', ') + ' typing…'
+        : 'Group info · ' + info.total + ' alumni'
+    const fresh = result.rows.filter(
+      (r) => !rows.some((old) => old.id === r.id),
+    )
+    if (!fresh.length) return
+    const list = $('#items'),
+      follow = list.scrollHeight - list.scrollTop - list.clientHeight < 110
+    rows = [...fresh, ...rows].sort((a, b) => b.id - a.id)
+    pages.put('list', query(), { rows: rows.slice(0, 30) })
+    list.querySelector('.empty')?.remove()
+    if (!chat || fresh.at(-1).id < rows[fresh.length]?.id) {
+      draw()
+      if (chat && follow) list.scrollTop = list.scrollHeight
+      return
+    }
+    list.insertAdjacentHTML(
+      'beforeend',
+      fresh
+        .reverse()
+        .map((r) => post(r, true))
+        .join(''),
+    )
+    photos()
+    paintFaces()
+    if (follow) list.scrollTop = list.scrollHeight
+    else toast('New messages below')
+  } finally {
+    chatPolling = false
+  }
+}
+function photoForm(group) {
+  const action = group ? 'logo' : 'portrait'
+  pop(
+    group ? 'Group logo' : 'Profile picture',
+    `<form id="${action}"><label>Choose a JPEG, PNG or WebP photo<input type="file" name="photo" required accept="image/jpeg,image/webp,image/png"></label><img id="miniPreview" hidden alt="New photo">${submit('Save photo')}</form>${btn('removePhoto', 'Trash2', 'Remove photo', 'danger wide', 'data-kind="' + action + '"')}`,
+  )
+  const input = $('dialog [type=file]')
+  input.onchange = async () => {
+    const form = input.form,
+      preview = $('#miniPreview'),
+      file = input.files[0]
+    form.photoData = null
+    if (!file) return
+    try {
+      const data = await compressPhoto(file, true)
+      if (input.files[0] !== file) return
+      form.photoData = preview.src = data
+      preview.hidden = false
+    } catch (e) {
+      input.value = ''
+      preview.hidden = true
+      preview.insertAdjacentHTML(
+        'afterend',
+        '<small>' + esc(e.message) + '</small>',
+      )
+    }
+  }
+}
+async function changePhoto(action, photo) {
+  const target = room,
+    owner = me.id
+  const result = await api(action, { photo, room: target })
+  if (me?.id !== owner) return
+  close()
+  if (action === 'portrait') {
+    me.portrait = result.portrait
+    if (photo) faces.set(me.portrait, photo)
+    await navigate('profile')
+  } else {
+    info.rooms.find((g) => g.id === target).hasLogo = !!photo
+    await navigate('chat')
+  }
+  toast(photo ? 'Photo saved' : 'Photo removed')
+}
+async function extraSave(id, d, f) {
+  if (id === 'directory') await directory(generation, d.filter.trim())
+  else if (id === 'portrait' || id === 'logo') {
+    if (!f.photoData) throw Error('Wait for the photo preview, then save.')
+    await changePhoto(id, f.photoData)
+  } else if (id === 'revise') {
+    const item = rows.find((r) => r.id === +d.id) || original
+    const update = await api('revise', {
+      id: +d.id,
+      body: encodeMentions(f, d.message),
+    })
+    close()
+    if (item) {
+      Object.assign(item, update)
+      const list = $('#items'),
+        position = list?.scrollTop
+      if (item === original) paintThread(item)
+      if (list) {
+        draw()
+        list.scrollTop = position
+      }
+    }
+    toast('Changes saved')
+  } else if (id === 'preferences') {
+    const prefs = Object.fromEntries(
+      Object.keys(labels).map((k) => [k, !!d[k]]),
+    )
+    me.preferences = (await api('preferences', prefs)).preferences
+    close()
+    toast('Notification settings saved')
+    checkAlerts().catch(() => {})
+  } else return false
+  return true
+}
+async function extraAction(a, el) {
+  const id = Number(el.dataset.id)
+  if (a === 'portrait' || a === 'logo') photoForm(a === 'logo')
+  else if (a === 'removePhoto') {
+    if (confirm('Remove this picture?'))
+      await changePhoto(el.dataset.kind, null)
+  } else if (a === 'nextMembers')
+    await directory(generation, directorySearch, true)
+  else if (a === 'quote') {
+    quoted = rows.find((r) => r.id === id)
+    if (!quoted) return true
+    $('#quoting').hidden = false
+    $('#quoting').innerHTML =
+      '<div><b>' +
+      esc(quoted.display) +
+      '</b>' +
+      rich(quoted.body.slice(0, 100) || 'Photo') +
+      '</div>' +
+      ib('clearQuote', 'X', 'Cancel reply')
+    $('#composer textarea').focus()
+  } else if (a === 'clearQuote') clearQuote()
+  else if (a === 'revise') {
+    const item = rows.find((r) => r.id === id) || original,
+      tags = new Map()
+    const display = item.body.replace(tokenPattern, (word, key, name) => {
+      tags.set(name, word)
+      return '@' + name
+    })
+    pop(
+      'Edit ' +
+        (view === 'chat'
+          ? 'message'
+          : view === 'thread' && item !== original
+            ? 'reply'
+            : 'post'),
+      `<form id="revise"><input type="hidden" name="id" value="${id}"><textarea name="message" aria-label="Text" rows="5" maxlength="${view === 'chat' ? 1000 : 2000}">${esc(display)}</textarea><div id="suggest"></div>${submit('Save changes')}</form>`,
+    )
+    $('#revise').tags = tags
+  } else if (a === 'mention') {
+    const input = $('#composer textarea')
+    input.setRangeText(
+      (input.selectionStart ? ' ' : '') + '@',
+      input.selectionStart,
+      input.selectionEnd,
+      'end',
+    )
+    input.focus()
+    suggestNames(input)
+  } else if (a === 'pick') {
+    const f = el.form,
+      input = f.querySelector('textarea'),
+      u = f.matchesList[id],
+      key = u.id.replaceAll('-', '').slice(0, 12)
+    let name =
+      u.display.trim().replace(/[^\p{L}\p{M}\p{N}_-]+/gu, '_') || 'member'
+    f.tags ??= new Map()
+    if (f.tags.has(name) && !f.tags.get(name).startsWith('@' + key + ':'))
+      name += '_' + key.slice(-5)
+    f.tags.set(name, '@' + key + ':' + name)
+    input.setRangeText('@' + name + ' ', ...f.range, 'end')
+    f.querySelector('#suggest').innerHTML = ''
+    input.focus()
+  } else if (a === 'tag') {
+    const { person: target } = await api('tag', { tag: el.dataset.tag })
+    if (!target) throw Error('Member unavailable.')
+    selected = target
+    close()
+    await navigate(target.id === me.id ? 'profile' : 'person')
+  } else if (a === 'rooms') {
+    pop(
+      'Group chats',
+      info.rooms
+        .map((r) =>
+          btn(
+            'room',
+            'MessageCircle',
+            esc(r.name),
+            'wide',
+            'data-id="' + r.id + '"',
+          ),
+        )
+        .join(''),
+    )
+  } else if (a === 'group') {
+    const group = info.rooms.find((g) => g.id === room)
+    pop(
+      esc(group.name),
+      '<p>This conversation is open to everyone in the alumni network.</p>' +
+        btn(
+          'nav',
+          'UsersRound',
+          'View members',
+          'wide',
+          'data-view="directory"',
+        ) +
+        btn('notifications', 'Bell', 'Notification settings', 'wide') +
+        (staff ? btn('logo', 'Camera', 'Change group logo', 'wide') : ''),
+    )
+  } else if (a === 'notifications') await notificationSettings()
+  else if (a === 'enablePush') await enablePush()
+  else if (a === 'disablePush') {
+    await api('subscribe', { device: null })
+    await notificationSettings()
+  } else return false
+  return true
+}
+
+const labels = {
+  posts: 'Posts & replies',
+  groups: 'Group messages',
+  mentions: 'Mentions',
+  security: 'Security activity',
+  birthdays: 'Birthday reminders',
+  shareBirthday: 'Announce my birthday to members',
+}
+let deviceStatus
+function unread() {
+  const bell = $('.top .bell')
+  if (bell) {
+    bell.classList.toggle('new', !!unreadCount)
+    bell.ariaLabel = unreadCount ? 'Notifications, unread' : 'Notifications'
+  }
+}
+function markRead() {
+  unreadCount = 0
+  unread()
+  seen = JSON.stringify([
+    alerts[0]?.created,
+    birthdays.map((u) => u.id),
+    new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }),
+  ])
+  try {
+    localStorage.setItem('read-' + me.id, seen)
+  } catch {}
+}
+async function checkAlerts() {
+  const owner = me
+  if (!owner || owner.temporary) return
+  const data = await api('alerts')
+  if (me !== owner) return
+  alerts = data.events
+  birthdays = data.birthdays
+  const today = new Date().toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+  })
+  const state = JSON.stringify([
+    alerts[0]?.created,
+    birthdays.map((u) => u.id),
+    today,
+  ])
+  unreadCount = (alerts.length || birthdays.length) && seen !== state
+  unread()
+  if (birthdays.length && unreadCount && view !== 'alerts') {
+    const key = 'birthday-' + owner.id
+    try {
+      if (localStorage.getItem(key) !== today) {
+        localStorage.setItem(key, today)
+        toast(
+          'Birthday today · ' +
+            birthdays
+              .map((u) => u.display)
+              .join(', ')
+              .slice(0, 80),
+        )
+      }
+    } catch {}
+  }
+}
+async function inbox(gen) {
+  await checkAlerts()
+  if (gen !== generation) return
+  markRead()
+  $('#content').innerHTML =
+    '<div class="between section"><h3>Activity</h3>' +
+    ib('notifications', 'Settings', 'Notification settings') +
+    '</div>' +
+    (birthdays.length
+      ? '<div class="birthdays"><h3>' +
+        ic('Cake') +
+        ' Birthdays today</h3>' +
+        birthdays.map(person).join('') +
+        '</div>'
+      : '') +
+    (alerts
+      .map((x) => {
+        const what = {
+          posts: 'shared a post',
+          groups: 'sent a message in ' + x.detail,
+          mentions: 'mentioned you',
+          reply: 'replied to your post',
+          security: x.detail,
+        }[x.kind]
+        const attr = x.room
+          ? 'data-act="room" data-id="' + x.room + '"'
+          : x.root
+            ? 'data-act="thread" data-id="' + x.root + '"'
+            : 'data-act="security"'
+        return (
+          '<button class="event" ' +
+          attr +
+          '>' +
+          ic(
+            x.kind === 'security'
+              ? 'ShieldCheck'
+              : x.room
+                ? 'MessageCircle'
+                : 'Bell',
+          ) +
+          '<span><strong>' +
+          esc(x.display) +
+          '</strong> · ' +
+          esc(what) +
+          '</span><small>' +
+          when(x.created) +
+          '</small></button>'
+        )
+      })
+      .join('') ||
+      (!birthdays.length ? empty('Bell', 'You’re up to date') : ''))
+  paintFaces()
+}
+async function notificationSettings() {
+  const gen = generation
+  deviceStatus = await api('device')
+  if (gen !== generation) return
+  pop(
+    'Notifications',
+    `<form id="preferences">${Object.entries(labels)
+      .map(
+        ([k, v]) =>
+          '<label class="toggle">' +
+          v +
+          '<input type="checkbox" name="' +
+          k +
+          '" ' +
+          (me.preferences[k] ? 'checked' : '') +
+          '></label>',
+      )
+      .join(
+        '',
+      )}<small>Birthday announcements show your name on the day, using India time. Announcements never include your birth year.</small>${submit('Save preferences')}</form><h3 class="device">On this device</h3>${deviceStatus.enabled ? btn('disablePush', 'Bell', 'Disable device alerts', 'wide') : deviceStatus.key && 'PushManager' in window && 'Notification' in window ? btn('enablePush', 'Bell', 'Allow device notifications', 'outline wide') : '<p>In-app alerts are available. Device alerts need Web Push setup and a supported browser.</p>'}`,
+  )
+}
+async function enablePush() {
+  const permission = await Notification.requestPermission()
+  if (permission !== 'granted')
+    throw Error(
+      'Device notifications are off. You can change this in your browser settings.',
+    )
+  const reg = await navigator.serviceWorker.ready
+  const key = Uint8Array.from(
+    atob(deviceStatus.key.replace(/-/g, '+').replace(/_/g, '/') + '='),
+    (c) => c.charCodeAt(0),
+  )
+  let sub = await reg.pushManager.getSubscription()
+  if (
+    sub &&
+    String(new Uint8Array(sub.options.applicationServerKey)) !== String(key)
+  ) {
+    await sub.unsubscribe()
+    sub = null
+  }
+  sub ??= await reg.pushManager.subscribe({
+    applicationServerKey: key,
+    userVisibleOnly: true,
+  })
+  await api('subscribe', { device: sub.toJSON() })
+  await notificationSettings()
+}
+function offerNotifications() {
+  if (!me || me.temporary || dialog.open || !$('.layout')) return
+  try {
+    const k = 'asked-' + me.id
+    if (localStorage.getItem(k)) return
+    localStorage.setItem(k, 'yes')
+    pop(
+      'Stay up to date',
+      '<p>Choose which posts, mentions, group messages, birthdays and security events you want to hear about.</p>' +
+        btn('notifications', 'Bell', 'Choose notifications', 'primary wide') +
+        btn('close', '', 'Maybe later', 'wide'),
+    )
+  } catch {}
+}
+function startExtras() {
+  clearInterval(alertTimer)
+  try {
+    seen = localStorage.getItem('read-' + me.id) || ''
+  } catch {}
+  const owner = me
+  setTimeout(() => {
+    if (owner === me && view !== 'alerts') checkAlerts().catch(() => {})
+  }, 2400)
+  alertTimer = setInterval(() => {
+    if (!document.hidden && me && !dialog.open && view !== 'alerts')
+      checkAlerts().catch(() => {})
+  }, 60000)
+  if (
+    matchMedia('(display-mode: standalone)').matches ||
+    navigator.standalone ||
+    installedHere
+  )
+    offerNotifications()
+}
+let installedHere = false
+window.addEventListener('appinstalled', () => {
+  installedHere = true
+  offerNotifications()
+})
+window.addEventListener('keydown', (e) => {
+  if (
+    e.key === 'F5' ||
+    ((e.ctrlKey || e.metaKey) && ['r', 'R', '+', '=', '-', '0'].includes(e.key))
+  )
+    e.preventDefault()
+})
+window.addEventListener(
+  'wheel',
+  (e) => {
+    if (e.ctrlKey) e.preventDefault()
+  },
+  { passive: false },
+)
+window.addEventListener('gesturestart', (e) => e.preventDefault(), {
+  passive: false,
+})
+window.addEventListener('beforeunload', (e) => {
+  if (attached || $('#composer textarea')?.value.trim() || $('#revise')) {
+    e.preventDefault()
+    e.returnValue = true
+  }
+})

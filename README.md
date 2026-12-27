@@ -1,50 +1,91 @@
-# XCoAE 1.1
+# XCoAE 1.2 Pro
 
-Private alumni network for Centre of Academic Excellence, Saidapet. This ZIP contains the full source, built web assets, Netlify Functions, the Neon Functions adapter, the original database schema and local tests. It contains no production passwords, database credentials or member records.
+Private alumni portal for Centre of Academic Excellence, Saidapet. This is a source update for the existing GitHub → Netlify → Neon project. It contains both the administration portal at /admin/ and the alumni portal at /. Use the **whole repository**, not just the public folder or Netlify Drop.
 
-## Upgrade an existing installation
+## Start here
 
-1. Keep the current Neon database. Version 1.1 works with the original schema. **Skip schema.sql and admin creation** on an existing installation.
-2. Extract this package and deploy the whole project using the Netlify instructions below. Check that the production function has the right database URL and site origin.
-3. Open `/admin/` on the published site. Use the existing admin email and current password. If the account has never completed setup, enter its unexpired temporary password. The separate setup code has been removed. If the password was lost, expired or previously shared, use the private recovery procedure below.
-4. Choose a new password of 12–160 characters if prompted. Select **Create passkey** and confirm your device screen lock, or **Maybe later**. The password continues to work.
-5. Alumni use `/`. In **Manage → Add alumni**, create and privately share each invitation. The temporary password appears once and expires in seven days. No automatic email is sent.
+Keep the existing 1.1 accounts and passwords. **Run migrations/1.2.sql on an isolated test database before testing this version.** It adds storage for profile photos, phones, preferences, quoted replies, edits, retries, typing, group logos and notifications. Read migrations/README.md before any approved database operation. Do not run schema.sql, admin:create or admin:reset on an installed site during this upgrade.
 
-A legacy setup hash is ignored and cleared after the temporary password changes. Existing completed accounts keep their passwords and passkeys. Do not restore an older deployment that requires a separate setup code after provisioning new admins.
+### 1. Make an update branch
 
-## Netlify with Neon Postgres
-
-Use Node.js 24 and npm. Run the commands from the extracted folder containing package.json. The web UI requires the backend functions, so a static upload of public/ alone cannot sign anyone in.
-
-In Netlify, configure these variables for **Functions** in production before deploying. Redeploy after changing them.
-
-| Variable | Value |
-| --- | --- |
-| DATABASE_URL | Your private Neon Postgres connection string with TLS. |
-| PORTAL_ORIGIN | The exact main HTTPS address, such as https://coae-x-alumni.netlify.app, with no path. If omitted on Netlify, the app uses the platform's URL variable. |
-
-Use the same hostname for the portal, admin page and passkeys. For an independent staging site, use a separate database and its own origin. Keep credentials out of the public folder, source control and build logs.
-
-For a Git deployment, connect the project root. The included netlify.toml runs `npm run build`, publishes `public` and bundles the functions in `netlify/functions`. Alternatively, deploy from your terminal to the existing site.
+The last verified Netlify publish used main at 1482c73 in nareshiitm26b/xcoae. This ZIP was made from the supplied 1.1 archive. Check for changes since that commit before replacing files. Open your existing repository in VS Code. Run these commands in its terminal.
 
 ```sh
+git status --short
+git remote -v
+git fetch origin
+git switch main
+git pull --ff-only origin main
+git log -1 --oneline
+git diff --name-status 1482c73..HEAD
+git switch -c update-1.2
+```
+
+Start with a clean working tree. If you have unsaved work or newer commits, preserve those changes and compare the affected files in VS Code before copying. If update-1.2 already exists, switch to it and inspect its existing changes. Never delete main.
+
+Extract the ZIP to a temporary folder. Copy its contents into the repository root, beside the existing package.json. Allow replacement of the matching project files after review. Keep .git and local environment files in place. Remove only the retired public/campus.webp asset if it is tracked.
+
+```sh
+git rm --ignore-unmatch public/campus.webp
 npm ci
 npm run build
 npm test
-npx netlify-cli login
-npx netlify-cli link
-npx netlify-cli status
+npx playwright-core install chromium
+npm run test:browser
+git status --short
+git diff --stat
 ```
 
-Check that the selected project is correct before publishing.
+Use Node 24. For an existing Chrome or Chromium executable, set CHROME_PATH to its absolute path instead of installing Chromium. Unit and browser tests use disposable local PostgreSQL with synthetic records. No live database is required. For a local timing experiment run node tests/benchmark.mjs. See PERFORMANCE.md for what it measures.
+
+### 2. Prepare an isolated preview
+
+1. In Neon, use a separate schema-only preview branch with synthetic accounts, or create an empty test branch and install schema.sql there once. Keep production data and access credentials out of previews. Review and apply migrations/1.2.sql to **the preview branch only**. For an empty test branch you may create a test admin using the private procedure below.
+2. In Netlify, open xcoae → Project configuration → Environment variables. Set **Functions** values separately for Deploy Previews and Production. Before opening a PR, ensure preview builds cannot inherit the live database. Keep the production settings unchanged.
+3. Use the following variables. Neither the ZIP nor GitHub should contain the actual values.
+
+| Name | Deploy Previews | Production |
+| --- | --- | --- |
+| DATABASE_URL | TLS connection string for isolated preview only | Keep the existing Neon connection |
+| PORTAL_ORIGIN | Exact HTTPS preview address, without a path | https://xcoae.netlify.app |
+| VAPID_PUBLIC_KEY | Optional test public key | Separate production public key |
+| VAPID_PRIVATE_KEY | Optional test private key | Separate secret production key |
+| VAPID_SUBJECT | Contact URI such as mailto:owner@example.test | Site owner's mailto contact URI |
+
+Only the three VAPID variables are new. They enable background Web Push. To create a pair run `npx web-push generate-vapid-keys` in a private terminal. Do not put its output in Git, chat or deployment logs. Use separate pairs for testing and production. Keep a given site's pair stable. Without these keys the in-app bell and notification preferences still work.
+
+### 3. Open the pull request
+
+Stage only reviewed paths. These commands assume you made no unrelated changes. Inspect the staged file names for secrets or real data before committing.
 
 ```sh
-npx netlify-cli deploy --build --prod
+git add .gitignore README.md CHANGELOG.md PERFORMANCE.md app.js build.mjs neon.mjs pack.mjs package.json package-lock.json netlify.toml lib netlify public tests migrations licenses schema.sql
+git diff --cached --name-status
+git diff --cached --check
+git commit -m "Update XCoAE to 1.2 Pro"
+git push -u origin update-1.2
 ```
 
-Open the main published address. Verify both portals and one test post. Netlify's scheduled function runs cleanup every ten minutes. Keep only one cleanup schedule per database.
+In GitHub select Pull requests → New pull request. Choose base main and compare update-1.2. Create the PR. Keep it unmerged. Open the Netlify Deploy Preview link from the PR. Set the preview PORTAL_ORIGIN to its exact address, for example https://deploy-preview-2--xcoae.netlify.app if the PR number is 2. Rebuild the preview after updating the variable. Credentials and passkeys for the live hostname should not be used on a preview.
 
-## Private admin recovery or first installation
+### 4. Check the preview before release
+
+- Sign in with a synthetic admin and invited alumni account. Check temporary password setup, password login and a new device passkey on the preview hostname. Test both roles separately.
+- Try an empty feed, then create text and photo posts. Reload and check counts, order, pagination, bookmarks, failed sends, edit, delete and replies. Try mentioning someone by typing @ and choosing a member from the list.
+- Tap a row in Members to open a details-only profile. In Edit profile, independently enable sharing of a phone number or full date of birth with signed-in members. Both switches start off. Test with a second account. Change your display name, photo, bio and contact details. A new sign-in email requires the current password. This changes the login address immediately and does not send a verification email.
+- Open Atti in two sessions. Check sending, typing, quotes, incoming messages, editing, deletion, the group list and admin logo controls. Chats remain visible to all signed-in members, as in 1.1.
+- Install on a phone. Choose notification categories, save, then open Profile → Settings → Notifications → Allow device notifications. Test the OS prompt, a background notification and sign-out. A device subscription belongs to a signed-in session. Re-enable it after signing in again. A browser subscription has one active account at a time. Invitations do not send emails.
+- Birthdays are in-app only and use India time. A member must enable **Announce my birthday**. Other members need Birthday reminders turned on. The reminder never includes the birth year. Contact sharing is independent of birthday reminders. Administrators retain their existing access to the member registry.
+- Try light and dark mode, portrait and landscape, the keyboard in Atti and app restart. Reload shortcuts and pull-to-refresh are suppressed where supported. Browser menus, operating system controls and accessibility settings can override web zoom or reload restrictions. Opening a photo remains available.
+- Review PERFORMANCE.md and repeat the timing checks with representative preview data. Check the Netlify build log and functions. Test the preview with real devices before approving release.
+
+### 5. Approved production rollout and rollback
+
+After the owner accepts the preview and migration, verify a recovery point, follow migrations/README.md and apply only migrations/1.2.sql to the existing production database. Confirm the 1.1 application still works. Merge the PR into main. Netlify builds from the root using npm run build, publishes public and bundles netlify/functions. Check the deployed commit and run the sign-in, Home, photo, Atti, notification and moderation checks again. The scheduled cleanup function runs every ten minutes. Do not configure duplicate schedules.
+
+If the application fails, restore the last working Netlify deploy and revert the PR in GitHub before the next main build. Leave the added columns and tables in place. For database recovery follow the separate plan in migrations/README.md. A code revert alone cannot reverse database changes.
+
+## Appendix for a blank test installation or a separate recovery request
 
 Run from a trusted terminal after `npm ci`. These commands write to the configured database. Keep the terminal output private. Never run these commands as part of a public build.
 
@@ -64,7 +105,7 @@ unset START_PASSWORD
 npm run admin:reset
 ```
 
-**New, empty database only** — First run schema.sql once in the Neon SQL editor. Set the private variables above. The creation command refuses to insert another admin if one already exists.
+**New, empty database only** — First run schema.sql and then migrations/1.2.sql in the Neon SQL editor on that blank branch. Set the private variables above. The creation command refuses to insert another admin if one already exists.
 
 ```sh
 npm run admin:create
@@ -80,7 +121,7 @@ Sign in at `/admin/` within seven days. A temporary session lasts at most 15 min
 
 ## Passkeys and sign-in help
 
-- For either role, open **Profile → Security → Add passkey**. On mobile, **Menu → Account security** is also available. After ten minutes, confirm your password when prompted and tap Add passkey again.
+- For either role, open **Profile → Settings → Security & passkeys → Add passkey**. On mobile, **Menu → Security & passkeys** is also available. After ten minutes, confirm your password when prompted and tap Add passkey again.
 - Use a supported browser with a device screen lock. If a slow connection delays the device prompt, follow the on-screen prompt to tap again. If multiple accounts are saved, select the matching admin or alumni account.
 - If the hostname changed, sign in with the password on the new site and register a new passkey there. Use **Security** to remove an old registration. Removing a registration from the portal does not delete the device's local copy.
 - If the portal shows a different address, verify PORTAL_ORIGIN and open that exact site. A generic service error can indicate an incomplete functions deployment or hosting access restrictions. For database errors, verify DATABASE_URL and the original schema in the correct branch.
@@ -119,3 +160,7 @@ If you already have a Chromium executable, set CHROME_PATH to its absolute path 
 - netlify/functions/api.mjs handles authenticated requests. lib/security.mjs handles password hashing. lib/seed.mjs is for private administration.
 - schema.sql is for a blank database. netlify/functions/expire.mjs invokes its cleanup routine.
 - tests/ contains the automated tests. The package lock pins the dependency versions.
+
+## Deployment guard for the update-1.2 pull request
+
+For this repository, Netlify builds bind Deploy Previews to the exact DEPLOY_PRIME_URL supplied by Netlify. This takes priority over the manual preview origin setting above. A preview connection must match the approved Neon preview endpoint in lib/preview.mjs. The function forces the dedicated xcoae_12_preview database name. It will reject any production endpoint. Deploy Previews can use an existing preview-scoped DATABASE_URL or the optional preview-only XCOAE_PREVIEW_DATABASE_URL secret. Do not use production credentials here. The scheduled cleanup function is disabled for preview builds. The main site uses the existing production configuration. A preview and the live site have separate passkeys.

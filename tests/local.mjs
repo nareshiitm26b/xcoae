@@ -5,9 +5,10 @@ import api from '../netlify/functions/api.mjs'
 import { provision } from '../lib/seed.mjs'
 import { rand } from '../lib/security.mjs'
 import { extname } from 'node:path'
-export async function fixture() {
+export async function fixture(migrate = true) {
   const db = new PGlite()
   await db.exec(await readFile('schema.sql', 'utf8'))
+  if (migrate) await db.exec(await readFile('migrations/1.2.sql', 'utf8'))
   const client = {
     query: async (s, v) => {
       try {

@@ -1,12 +1,12 @@
 {
- "name": "XCoAE",
+ "name": "XCoAE 1.2 Pro",
  "short_name": "XCoAE",
  "start_url": "/",
  "scope": "./",
  "display": "standalone",
  "orientation": "any",
- "background_color": "#ffffff",
- "theme_color": "#ffffff",
+ "background_color": "#071322",
+ "theme_color": "#071322",
  "icons": [
   {
    "src": "icon-192.png",

@@ -1,6 +1,6 @@
 {
   "name": "xcoae",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "XCoAE alumni network",
   "directories": {
     "lib": "lib",
@@ -25,7 +25,8 @@
     "@simplewebauthn/server": "13.2.2",
     "esbuild": "0.25.12",
     "lucide": "0.468.0",
-    "pg": "8.16.3"
+    "pg": "8.16.3",
+    "web-push": "4.0.0"
   },
   "private": true,
   "devDependencies": {
