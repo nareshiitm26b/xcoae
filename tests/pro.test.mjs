@@ -87,7 +87,11 @@ test('upgrade preserves existing content and credentials. New writes, profiles a
   const post = (await call('list', { id: item.id })).rows[0]
   assert.equal(post.body, 'Updated')
   assert.equal(post.replies, 1)
-  const reply = (await call('list', { parent: item.id })).rows[0]
+  const thread = await call('list', { parent: item.id, thread: true })
+  assert.equal(thread.original.id, item.id)
+  assert.equal(thread.original.body, 'Updated')
+  assert.equal(thread.rows.length, 1)
+  const reply = thread.rows[0]
   assert.ok(Date.parse(reply.expires) <= Date.parse(post.expires))
   await call('logo', { room: 1, photo: null }, 1, 403)
   const tag = user.id.replaceAll('-', '').slice(0, 12)
@@ -130,6 +134,37 @@ test('upgrade preserves existing content and credentials. New writes, profiles a
     0,
     400,
   )
+  const card = async (i = 1) =>
+    (await call('memberCard', { id: user.id }, i)).member
+  await call('memberCard', { id: user.id }, 2, 401)
+  assert.equal((await card()).phone, null)
+  assert.equal((await card()).dob, null)
+  assert.equal((await card(0)).phone, '1234567890')
+  const privacy = {
+    display: 'Public',
+    bio: 'Bio',
+    showDob: true,
+    showPhone: false,
+  }
+  await call('profile', privacy)
+  assert.equal((await card()).dob, start.me.dob)
+  assert.equal((await card()).phone, null)
+  await call('profile', { ...privacy, showPhone: true })
+  await call('preferences', start.me.preferences)
+  const shared = await card()
+  assert.equal(shared.phone, '1234567890')
+  assert.equal(shared.dob, start.me.dob)
+  assert.deepEqual(Object.keys(shared).sort(), [
+    'bio',
+    'display',
+    'dob',
+    'id',
+    'phone',
+    'portrait',
+  ])
+  await call('profile', { ...privacy, showDob: false })
+  assert.equal((await card()).phone, null)
+  assert.equal((await card()).dob, null)
   for (const person of [
     (await call('person', { id: user.id }, 1)).person,
     ...(await call('people', {}, 1)).people,

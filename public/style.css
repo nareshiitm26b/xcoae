@@ -2143,11 +2143,45 @@ blockquote {
   overflow-anchor: none;
 }
 @media (max-width: 650px) {
-  .layout:has(.stream[data-view='directory'], .stream[data-view='alerts'])
+  .layout:has(.stream[data-view='directory'], .stream[data-view='alerts'], .stream[data-view='member'])
     .postBtn {
     display: none;
   }
   .top h2 {
     min-width: 0;
   }
+}
+.memberCard h2 {
+  margin-top: 12px;
+}
+.memberCard dt {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--sub);
+}
+.memberCard dd {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+}
+.stream[data-view="member"] + .side {
+  visibility: hidden;
+}
+
+.sendingPost {
+  padding: 16px;
+  background: var(--soft);
+  border-bottom: 1px solid var(--line);
+}
+.sendingPost small {
+  color: var(--accent);
+  margin-left: 10px;
+}
+.sendingPost p {
+  margin-top: 6px;
+  white-space: pre-wrap;
+}
+#composer.sending > .row:not(.tools) {
+  display: none;
 }

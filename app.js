@@ -1,3 +1,4 @@
+import { pageStore } from './lib/pages.js'
 import { passkeys } from './lib/passkeys.js'
 import { photoStore, compressPhoto } from './lib/photos.js'
 import {
@@ -150,6 +151,7 @@ const ib = (act, icon, label, cl = '', attrs = '') =>
   )
 const keys = passkeys(api)
 const pictures = photoStore(api)
+const pages = pageStore(api)
 let initialRead,
   latestSeen = 0,
   firstPage = null,
@@ -217,7 +219,10 @@ function close() {
 dialog.onclose = () => {
   if (!dialog.open) dialog.innerHTML = ''
 }
+let sessionEpoch = 0,
+  signingOut = false
 async function api(action, args = {}) {
+  const epoch = sessionEpoch
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 25000)
   let res
@@ -242,18 +247,39 @@ async function api(action, args = {}) {
   const data = await res
     .json()
     .catch(() => ({ error: 'Connection interrupted. Please retry.' }))
-  if (res.status === 401 && me) login()
+  if (epoch !== sessionEpoch) throw Error('Session changed.')
+  if (res.status === 401 && me && !signingOut) login()
   if (data.error || !res.ok)
     throw Object.assign(Error(data.error || 'Please try again.'), {
       status: res.status,
     })
+  if (['react', 'write', 'remove', 'revise'].includes(action)) {
+    pages.changed(action, args, data)
+    if (!loading) ++loadNumber
+  }
+  if (
+    [
+      'profile',
+      'portrait',
+      'edit',
+      'invite',
+      'active',
+      'destroy',
+      'reset',
+    ].includes(action)
+  )
+    pages.clear()
   return data
 }
 function login() {
+  sessionEpoch++
   resetExtras()
   firstPage = startInfo = null
   keys.clear()
   pictures.clear()
+  pages.clear()
+  directoryPeople = []
+  directorySearch = ''
   observer.disconnect()
   clearTimeout(toastTimer)
   $('#toast').classList.remove('show')
@@ -364,7 +390,12 @@ async function authAction(a, el) {
     keys.clear()
     await enter(me)
   } else if (a === 'logout') {
-    await api('logout')
+    signingOut = true
+    try {
+      await api('logout')
+    } finally {
+      signingOut = false
+    }
     history.replaceState(null, '', location.pathname)
     login()
   } else if (a === 'close') close()
@@ -477,6 +508,7 @@ const navs = {
   thread: ['MessageCircle', 'Discussion'],
   person: ['UserRound', 'Profile'],
   directory: ['UsersRound', 'Members'],
+  member: ['UserRound', 'Profile'],
   alerts: ['Bell', 'Notifications'],
 }
 const avatar = (u) =>
@@ -543,6 +575,18 @@ async function shell() {
    .join('')}</section>
  <div class="note">${ic('Clock3', 17)} New posts and messages expire after ${info.hours} hours.</div>${btn('install', 'Download', 'Install app', 'link small')}</aside></div>`
   startExtras()
+  // Warm the personal tab without delaying Home or decoding its photos.
+  if (!location.hash && !staff)
+    setTimeout(() => {
+      if (
+        me === current &&
+        !signingOut &&
+        !document.hidden &&
+        view === 'home' &&
+        !pages.peek('list', { author: me.id })
+      )
+        pages.fetchPage('list', { author: me.id }).catch(() => {})
+    }, 350)
   const id = Number(location.hash.slice(6))
   if (
     location.hash.startsWith('#post-') &&
@@ -677,34 +721,83 @@ function query() {
 let loadNumber = 0,
   loading = false,
   hasMore = false
-async function refresh(more = false, quiet = false) {
+function paintThread(item) {
+  original = item
+  $('#original').innerHTML = post(item)
+  $('#replyCount').textContent = item.replies
+  paintFaces()
+  photos()
+}
+async function refresh(more = false, quiet = false, revisit = false) {
   if ((quiet && loading) || (more && !rows.length)) return
   const gen = generation,
-    load = ++loadNumber
-  loading = true
-  try {
-    const result =
-      view === 'home' && firstPage
-        ? { rows: firstPage }
-        : await api('list', {
-            ...query(),
-            ...(more ? { before: rows.at(-1).id } : {}),
-          })
-    if (gen !== generation || load !== loadNumber) return
-    firstPage = null
-    if (!more) latestSeen = result.rows[0]?.id || 0
+    load = ++loadNumber,
+    args = query()
+  const thread = view === 'thread' && !more
+  if (thread) args.thread = true
+  const current = () => gen === generation && load === loadNumber
+  let painted = false
+  function render(result) {
+    if (!current()) return
+    if (thread) {
+      if (
+        !result.original ||
+        Date.parse(result.original.expires) <= Date.now()
+      ) {
+        original = null
+        $('#content').innerHTML = empty(
+          'Clock3',
+          'Post unavailable',
+          'This post may have been removed or expired.',
+        )
+        return
+      }
+      if (JSON.stringify(original) !== JSON.stringify(result.original))
+        paintThread(result.original)
+    }
+    const fresh = result.rows.filter((r) => Date.parse(r.expires) > Date.now())
+    if (!more) latestSeen = fresh[0]?.id || 0
     hasMore = result.rows.length === 30
-    const key = JSON.stringify(result.rows)
-    if (quiet && stamp === key) return
+    const key = JSON.stringify(fresh)
+    if ((quiet || painted) && stamp === key) return
     stamp = key
-    rows = more ? [...rows, ...result.rows] : result.rows
-    const oldHeight = $('#items').scrollHeight
+    rows = more ? [...rows, ...fresh] : fresh
+    const list = $('#items'),
+      height = list.scrollHeight,
+      top = list.scrollTop
     draw()
     if (view === 'chat') {
-      const list = $('#items')
-      if (more) list.scrollTop += list.scrollHeight - oldHeight
-      else list.scrollTop = list.scrollHeight
+      if (more) list.scrollTop += list.scrollHeight - height
+      else
+        list.scrollTop =
+          painted && height - top - list.clientHeight > 110
+            ? top
+            : list.scrollHeight
     }
+    painted = true
+  }
+  loading = true
+  try {
+    if (view === 'home' && firstPage) {
+      const initial = { rows: firstPage }
+      firstPage = null
+      pages.put('list', {}, initial)
+      render(initial)
+      return
+    }
+    const hit = revisit && pages.peek('list', args)
+    if (hit) render(hit)
+    const request = more
+      ? api('list', { ...args, before: rows.at(-1).id })
+      : pages.fetchPage('list', args)
+    if (painted) {
+      // A background check must not hold down a tab or block posting.
+      request.then(render).catch(() => {
+        if (current()) toast('Could not refresh. Showing recent posts.')
+      })
+      return
+    }
+    render(await request)
   } finally {
     if (load === loadNumber) loading = false
   }
@@ -728,6 +821,13 @@ async function openView(next) {
   clearInterval(timer)
   observer.disconnect()
   const gen = ++generation
+  const from = view
+  const openedPost =
+    next === 'thread' &&
+    (rows.find((r) => r.id === focusPost) ||
+      (original?.id === focusPost && original))
+  ++loadNumber
+  loading = false
   if (next !== 'thread' && location.hash)
     history.replaceState(null, '', location.pathname)
   rows = []
@@ -747,7 +847,7 @@ async function openView(next) {
     else b.removeAttribute('aria-current')
   })
   $('.top').innerHTML =
-    `<div class="row">${['person', 'thread', 'alerts', 'directory'].includes(view) ? ib('nav', 'ArrowLeft', 'Back', '', 'data-view="' + (['person', 'thread'].includes(view) ? prevView : 'home') + '"') : '<img alt="XCoAE" src="/icon-192.png">'}<h2>${navs[view][1]}</h2></div>
+    `<div class="row">${['person', 'thread', 'alerts', 'directory', 'member'].includes(view) ? ib('nav', 'ArrowLeft', 'Back', '', 'data-view="' + (view === 'member' ? 'directory' : ['person', 'thread'].includes(view) ? prevView : 'home') + '"') : '<img alt="XCoAE" src="/icon-192.png">'}<h2>${navs[view][1]}</h2></div>
   <div class="row">${ib('nav', 'UsersRound', 'Members', '', 'data-view="directory"')}${ib('nav', 'Bell', 'Notifications', 'bell', 'data-view="alerts"')}${ib('reload', 'RefreshCw', 'Refresh')}${ib('menu', view === 'profile' ? 'Settings' : 'Menu', view === 'profile' ? 'Settings' : 'Menu')}</div>`
   unread()
   $('#content').innerHTML = '<div class="pending"></div>'
@@ -755,7 +855,12 @@ async function openView(next) {
   if (view === 'manage') return management(gen)
   let before = ''
   if (view === 'home') before = composer()
-  if (view === 'directory') return directory(gen)
+  if (view === 'directory')
+    return directory(
+      gen,
+      from === 'member' || from === 'directory' ? directorySearch : '',
+    )
+  if (view === 'member') return memberCard(gen)
   if (view === 'alerts') return inbox(gen)
   if (view === 'chat') {
     const group = info.rooms.find((x) => x.id === room) || info.rooms[0]
@@ -768,29 +873,11 @@ async function openView(next) {
       .catch(() => {})
   }
   if (view === 'explore') {
-    const result = await api('people', { search })
-    if (gen !== generation) return
-    people = result.people
-    before = `<form id="search" class="row"><span class="input">${ic('Search')}<input name="query" maxlength="80" placeholder="Search alumni, batches and posts" value="${esc(search)}" aria-label="Search"></span><button type="submit" class="primary">Search</button></form><h3 class="section">People</h3><div class="people">${people.map(person).join('') || '<p>No alumni found.</p>'}</div><h3 class="section">Posts</h3>`
+    before = `<form id="search" class="row"><span class="input">${ic('Search')}<input name="query" maxlength="80" placeholder="Search alumni, batches and posts" value="${esc(search)}" aria-label="Search"></span><button type="submit" class="primary">Search</button></form><h3 class="section">People</h3><div class="people"></div><h3 class="section">Posts</h3>`
   }
   if (view === 'thread') {
-    const r = await api('list', { id: focusPost })
-    if (gen !== generation) return
-    if (!r.rows.length) {
-      $('#content').innerHTML = empty(
-        'Clock3',
-        'Post unavailable',
-        'This post may have been removed or expired.',
-      )
-      return
-    }
-    original = r.rows[0]
     before =
-      '<div id="original">' +
-      post(original) +
-      '</div><h3 class="section">Replies <span id="replyCount">' +
-      original.replies +
-      '</span></h3>' +
+      '<div id="original"></div><h3 class="section">Replies <span id="replyCount"></span></h3>' +
       composer()
   }
   if (view === 'profile' || view === 'person') {
@@ -812,7 +899,32 @@ async function openView(next) {
     list.insertAdjacentHTML('afterend', composer())
   }
   paintFaces()
-  initialRead = refresh()
+  if (
+    view === 'thread' &&
+    openedPost &&
+    Date.parse(openedPost.expires) > Date.now()
+  )
+    paintThread(openedPost)
+  if (view === 'explore') {
+    const args = { search, offset: 0 }
+    const paint = (data) => {
+      if (gen !== generation) return
+      people = data.people
+      $('.people').innerHTML =
+        people.map(person).join('') || '<p>No alumni found.</p>'
+      paintFaces()
+    }
+    const cached = pages.peek('people', args)
+    if (cached) paint(cached)
+    pages
+      .fetchPage('people', args)
+      .then(paint)
+      .catch(() => {
+        if (gen === generation && !cached)
+          $('.people').textContent = 'Could not load members.'
+      })
+  }
+  initialRead = refresh(false, false, true)
   await initialRead
   let tick = 0
   if (['home', 'chat'].includes(view) && gen === generation)
@@ -984,6 +1096,19 @@ async function save(id, d, f) {
       f.last = fingerprint
       f.sendKey = crypto.randomUUID()
     }
+    const sending = document.createElement('div')
+    sending.className = 'sendingPost'
+    sending.setAttribute('role', 'status')
+    sending.innerHTML =
+      '<strong>' +
+      esc(me.display) +
+      '</strong><small>Sending…</small><p>' +
+      esc(d.body.trim() || 'Photo') +
+      '</p>'
+    if (view !== 'chat') {
+      $('#items').before(sending)
+      f.classList.add('sending')
+    }
     try {
       sent = await api('write', {
         body: encodeMentions(f, d.body),
@@ -994,6 +1119,8 @@ async function save(id, d, f) {
         parent: view === 'thread' ? focusPost : null,
       })
     } finally {
+      sending.remove()
+      f.classList.remove('sending')
       textarea.readOnly = fileButton.disabled = false
       if (clearPhoto) clearPhoto.disabled = false
     }
@@ -1042,7 +1169,13 @@ async function save(id, d, f) {
   } else if (id === 'editProfile') {
     const oldEmail = me.email,
       oldDisplay = me.display
-    me = (await api('profile', d)).me
+    me = (
+      await api('profile', {
+        ...d,
+        showPhone: !!d.showPhone,
+        showDob: !!d.showDob,
+      })
+    ).me
     if (me.email !== oldEmail || me.display !== oldDisplay) keys.updateLabel(me)
     close()
     await navigate('profile')
@@ -1090,6 +1223,7 @@ async function interact(a, el) {
     }
     if (a === 'reload') {
       if ($('#items') && ['home', 'chat'].includes(view)) return refresh()
+      if (view === 'directory' || view === 'member') return navigate(view)
       const gen = generation
       const updated = await api('info')
       if (gen !== generation) return
@@ -1118,7 +1252,10 @@ async function interact(a, el) {
     $('.rail [data-act="theme"]').innerHTML =
       ic(theme === 'dark' ? 'Sun' : 'Moon') + '<span>Appearance</span>'
   } else if (a === 'menu') settings()
-  else if (a === 'person') {
+  else if (a === 'memberCard') {
+    selected = directoryPeople.find((u) => u.id === el.dataset.user)
+    if (selected) await navigate('member')
+  } else if (a === 'person') {
     close()
     if (el.dataset.user === me.id) return navigate('profile')
     const gen = generation
@@ -1349,31 +1486,61 @@ function paintFaces() {
     .finally(() => ids.forEach((k) => pendingFaces.delete(k)))
 }
 let directorySearch = '',
-  directoryCount = 0
+  directoryPeople = [],
+  directoryRequest = 0
 async function directory(gen, term = '', more = false) {
-  const data = await api('people', {
-    search: term,
-    offset: more ? directoryCount : 0,
-  })
-  if (gen !== generation) return
+  const request = ++directoryRequest,
+    args = { search: term, offset: more ? directoryPeople.length : 0 }
   if (!more) {
     directorySearch = term
-    directoryCount = 0
+    directoryPeople = []
     $('#content').innerHTML =
-      `<form class="row" id="directory"><span class="input">${ic('Search', 18)}<input aria-label="Find members" name="filter" maxlength="80" placeholder="Search by name or batch" value="${esc(term)}"></span><button type="submit" class="primary">Find</button></form><div id="directoryList"></div><div class="center">${btn('nextMembers', '', 'More members', 'outline')}</div>`
+      `<form class="row" id="directory"><span class="input">${ic('Search', 18)}<input aria-label="Find members" name="filter" maxlength="80" placeholder="Search by name or batch" value="${esc(term)}"></span><button type="submit" class="primary">Find</button></form><div id="directoryList"><div class="pending"></div></div><div class="center">${btn('nextMembers', '', 'More members', 'outline', 'hidden')}</div>`
   }
-  directoryCount += data.people.length
-  $('#directoryList').insertAdjacentHTML(
-    'beforeend',
-    data.people
-      .map(
-        (u) =>
-          `<button class="member person" data-act="person" data-user="${u.id}">${avatar(u)}<div>${label(u)}<small>${esc(u.bio)}</small></div>${ic('ChevronRight', 18)}</button>`,
-      )
-      .join('') || (!more ? empty('UsersRound', 'No members found') : ''),
-  )
-  $('[data-act=nextMembers]').hidden = data.people.length < 100
-  paintFaces()
+  const current = () => gen === generation && request === directoryRequest
+  function paint(data) {
+    if (!current()) return
+    directoryPeople = more ? [...directoryPeople, ...data.people] : data.people
+    $('#directoryList').innerHTML =
+      directoryPeople
+        .map(
+          (u) =>
+            `<button class="member person" data-act="memberCard" data-user="${u.id}">${avatar(u)}<div>${label(u)}<small>${esc(u.bio)}</small></div>${ic('ChevronRight', 18)}</button>`,
+        )
+        .join('') || empty('UsersRound', 'No members found')
+    $('[data-act=nextMembers]').hidden = data.people.length < 100
+    paintFaces()
+  }
+  const hit = !more && pages.peek('people', args)
+  if (hit) paint(hit)
+  try {
+    paint(await pages.fetchPage('people', args))
+  } catch (e) {
+    if (current() && !hit) throw e
+  }
+}
+async function memberCard(gen) {
+  const user = selected
+  function paint(u, pending) {
+    const value = (v) => (pending ? '…' : esc(v || 'Not shared'))
+    const date =
+      u.dob &&
+      new Date(u.dob + 'T00:00:00Z').toLocaleDateString('en-IN', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+        timeZone: 'UTC',
+      })
+    $('#content').innerHTML =
+      `<section class="profile memberCard">${avatar(u)}<h2>${esc(u.display)}</h2><dl><dt>Bio</dt><dd>${esc(u.bio || 'No bio yet')}</dd><dt>Phone number</dt><dd>${value(u.phone)}</dd><dt>Date of birth</dt><dd>${value(date)}</dd></dl></section>`
+    paintFaces()
+  }
+  paint(user, true)
+  const { member } = await api('memberCard', { id: user.id })
+  if (gen !== generation) return
+  if (!member)
+    $('#content').innerHTML = empty('UserRound', 'Member unavailable')
+  else paint(member, false)
 }
 function settings() {
   pop(
@@ -1384,7 +1551,7 @@ function settings() {
 function editProfile() {
   pop(
     'Edit profile',
-    `<form id="editProfile">${field('Display name', 'display', 'text', me.display, 'required maxlength="48"')}<label>Bio<textarea name="bio" rows="2" maxlength="160">${esc(me.bio)}</textarea></label><small>Only you and authorised administrators can see your email and date of birth. Your phone stays private.</small>${field('Date of birth', 'dob', 'date', me.dob, me.dob ? 'required' : '')}${field('Phone', 'phone', 'tel', me.phone, 'maxlength="24"')}${field('Sign-in email', 'email', 'email', me.email)}<div hidden id="confirmEmail">${pass('Confirm password for new email', 'current')}</div>${submit('Save profile')}</form>`,
+    `<form id="editProfile">${field('Display name', 'display', 'text', me.display, 'required maxlength="48"')}<label>Bio<textarea name="bio" rows="2" maxlength="160">${esc(me.bio)}</textarea></label><small>Your sign-in email stays private. Choose what other signed-in members can see.</small>${field('Date of birth', 'dob', 'date', me.dob, me.dob ? 'required' : '')}${field('Phone', 'phone', 'tel', me.phone, 'maxlength="24"')}<label class="toggle">Show my phone number to members<input type="checkbox" name="showPhone" ${me.showPhone ? 'checked' : ''}></label><label class="toggle">Show my full date of birth to members<input type="checkbox" name="showDob" ${me.showDob ? 'checked' : ''}></label>${field('Sign-in email', 'email', 'email', me.email)}<div hidden id="confirmEmail">${pass('Confirm password for new email', 'current')}</div>${submit('Save profile')}</form>`,
   )
   const input = $('#editProfile [name=email]')
   input.oninput = () => {
@@ -1489,6 +1656,7 @@ async function pulse(gen) {
           : page.rows
       hasMore = page.rows.length === 30 && hasMore
       latestSeen = rows[0]?.id || 0
+      pages.put('list', query(), { rows: rows.slice(0, 30) })
       draw()
       if (chat) $('#items').scrollTop = pos
       return
@@ -1505,6 +1673,7 @@ async function pulse(gen) {
     const list = $('#items'),
       follow = list.scrollHeight - list.scrollTop - list.clientHeight < 110
     rows = [...fresh, ...rows].sort((a, b) => b.id - a.id)
+    pages.put('list', query(), { rows: rows.slice(0, 30) })
     list.querySelector('.empty')?.remove()
     if (!chat || fresh.at(-1).id < rows[fresh.length]?.id) {
       draw()
@@ -1586,7 +1755,7 @@ async function extraSave(id, d, f) {
       Object.assign(item, update)
       const list = $('#items'),
         position = list?.scrollTop
-      if (item === original) $('#original').innerHTML = post(item)
+      if (item === original) paintThread(item)
       if (list) {
         draw()
         list.scrollTop = position
@@ -1844,7 +2013,7 @@ async function notificationSettings() {
       )
       .join(
         '',
-      )}<small>Birthday announcements show your name on the day, using India time. Your birth year stays private.</small>${submit('Save preferences')}</form><h3 class="device">On this device</h3>${deviceStatus.enabled ? btn('disablePush', 'Bell', 'Disable device alerts', 'wide') : deviceStatus.key && 'PushManager' in window && 'Notification' in window ? btn('enablePush', 'Bell', 'Allow device notifications', 'outline wide') : '<p>In-app alerts are available. Device alerts need Web Push setup and a supported browser.</p>'}`,
+      )}<small>Birthday announcements show your name on the day, using India time. Announcements never include your birth year.</small>${submit('Save preferences')}</form><h3 class="device">On this device</h3>${deviceStatus.enabled ? btn('disablePush', 'Bell', 'Disable device alerts', 'wide') : deviceStatus.key && 'PushManager' in window && 'Notification' in window ? btn('enablePush', 'Bell', 'Allow device notifications', 'outline wide') : '<p>In-app alerts are available. Device alerts need Web Push setup and a supported browser.</p>'}`,
   )
 }
 async function enablePush() {

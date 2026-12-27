@@ -149,6 +149,8 @@ const pub = (m) => ({
   dob: m.dob instanceof Date ? m.dob.toISOString().slice(0, 10) : m.dob || '',
   portrait: m.portrait,
   preferences: prefs(m.preferences),
+  showPhone: m.preferences?.showPhone === true,
+  showDob: m.preferences?.showDob === true,
 })
 export default async function api(req, ctx) {
   const headers = {
@@ -506,6 +508,102 @@ export default async function api(req, ctx) {
       check(row, 'Please sign in again.', 401)
       return reply(row)
     }
+
+    // Authenticate and read in one database round trip. Only a fully signed-in
+    // viewer can execute the private projection. Never return the session row.
+    async function readPage(fields, args) {
+      const row = await one(
+        `select viewer.temporary, case when not viewer.temporary then json_build_object(${fields}) end as page
+        from (${sessionViewer('$1', '$2')}) viewer`,
+        ...args,
+      )
+      check(row, 'Please sign in again.', 401)
+      check(!row.temporary, 'Change your temporary password first.', 403)
+      return row.page
+    }
+    const arraySQL = (sql) =>
+      `(select coalesce(json_agg(p),'[]') from (${sql}) p)`
+    if (a === 'memberCard') {
+      const id = str(b.id, 36)
+      const page = await readPage(
+        `'member', (select json_build_object(
+        'id',m.id,'display',m.display,'bio',m.bio,'portrait',m.portrait,
+        'phone',case when m.id=viewer.id or m.preferences->'showPhone'='true'::jsonb then nullif(m.phone,'') end,
+        'dob',case when m.id=viewer.id or m.preferences->'showDob'='true'::jsonb then m.dob::text end)
+        from members m where m.id=$3 and m.active and not m.temporary)`,
+        [token, staff, id],
+      )
+      return reply(page)
+    }
+    if (a === 'people') {
+      const sql = `select ${profileFields} from members m where active and not temporary and (display ilike $3 or batch ilike $3 or ${tagSQL} ilike $3) order by lower(display),id limit 100 offset $4`
+      return reply(
+        await readPage(`'people',${arraySQL(sql)}`, [
+          token,
+          staff,
+          '%' + str(b.search || '', 80, true) + '%',
+          b.offset ? number(b.offset) : 0,
+        ]),
+      )
+    }
+    if (a === 'photos' || a === 'portraits') {
+      const faces = a === 'portraits'
+      check(
+        Array.isArray(b.ids) &&
+          b.ids.length > 0 &&
+          b.ids.length <= (faces ? 32 : 4),
+      )
+      const sql = faces
+        ? 'select revision,photo from portraits where revision=any($3::uuid[])'
+        : 'select id,image,expires from content where id=any($3::int[]) and image is not null and expires>now()'
+      return reply(
+        await readPage(`'photos',${arraySQL(sql)}`, [
+          token,
+          staff,
+          faces ? b.ids : [...new Set(b.ids.map(number))],
+        ]),
+      )
+    }
+    if (a === 'list') {
+      let where = ['c.expires>now()'],
+        args = [token, staff],
+        add = (v) => '$' + args.push(v)
+      if (b.room) where.push('c.room=' + add(number(b.room)))
+      else if (b.parent) where.push('c.parent=' + add(number(b.parent)))
+      else where.push('c.room is null and c.parent is null')
+      if (b.id) where.push('c.id=' + add(number(b.id)))
+      if (b.before) where.push('c.id<' + add(number(b.before)))
+      if (b.after) where.push('c.id>' + add(number(b.after)))
+      if (b.search) {
+        const p = add('%' + str(b.search, 80) + '%')
+        where.push('(c.body ilike ' + p + ' or m.display ilike ' + p + ')')
+      }
+      if (b.saved)
+        where.push(
+          "exists(select 1 from reactions r where r.item=c.id and r.member=viewer.id and r.kind='bookmark')",
+        )
+      if (b.author)
+        where.push(
+          '(c.author=' +
+            add(str(b.author, 36)) +
+            ' or exists(select 1 from reactions r where r.item=c.id and r.member=$' +
+            args.length +
+            " and r.kind='repost'))",
+        )
+
+      const feed = timeline(where.join(' and '), 'viewer.id', !!b.after)
+      let fields = `'rows',${arraySQL(feed)}`
+      if (b.thread && b.parent && !b.room) {
+        const root = timeline(
+          'c.id=$3 and c.parent is null and c.room is null and c.expires>now()',
+          'viewer.id',
+        )
+        fields += `, 'original', (select row_to_json(p) from (${root}) p)`
+      }
+      const page = await readPage(fields, args)
+      if (b.after) page.rows.reverse()
+      return reply(page)
+    }
     const m = await one(
       "select m.*,s.fresh>now()-interval '10 minutes' as recent from sessions s join members m on m.id=s.member and m.version=s.version where s.token=$1 and s.expires>now() and m.active and m.admin=$2 and (not m.temporary or m.valid_until>now())",
       token,
@@ -675,7 +773,7 @@ export default async function api(req, ctx) {
         )
       }
       const updated = await one(
-        `update members set display=$1,bio=$2,email=$3,dob=$4,phone=$5 where id=$6 and active and version=$7 returning *,dob::text as dob_text`,
+        `update members set display=$1,bio=$2,email=$3,dob=$4,phone=$5,preferences=preferences || $8::jsonb where id=$6 and active and version=$7 returning *,dob::text as dob_text`,
         str(b.display, 48),
         str(b.bio, 160, true),
         address,
@@ -683,6 +781,13 @@ export default async function api(req, ctx) {
         phone,
         m.id,
         m.version,
+        JSON.stringify(
+          Object.fromEntries(
+            ['showPhone', 'showDob']
+              .filter((k) => typeof b[k] === 'boolean')
+              .map((k) => [k, b[k]]),
+          ),
+        ),
       )
       check(updated, 'Please sign in again.', 401)
       if (address !== m.email) await security(m.id, 'Sign-in email changed')
@@ -704,15 +809,6 @@ export default async function api(req, ctx) {
           )
       return reply(result)
     }
-    if (a === 'portraits') {
-      check(Array.isArray(b.ids) && b.ids.length <= 32)
-      return reply({
-        photos: await q(
-          'select revision,photo from portraits where revision=any($1::uuid[])',
-          b.ids,
-        ),
-      })
-    }
     if (a === 'preferences') {
       const options = {}
       for (const k of categories) {
@@ -720,7 +816,7 @@ export default async function api(req, ctx) {
         options[k] = b[k]
       }
       await q(
-        'update members set preferences=$1::jsonb where id=$2',
+        'update members set preferences=preferences || $1::jsonb where id=$2',
         JSON.stringify(options),
         m.id,
       )
@@ -812,30 +908,6 @@ export default async function api(req, ctx) {
           b.id,
         ),
       })
-    if (a === 'people') {
-      const offset = b.offset ? number(b.offset) : 0
-      return reply({
-        people: await q(
-          'select ' +
-            profileFields +
-            ' from members m where active and not temporary and (display ilike $1 or batch ilike $1 or ' +
-            tagSQL +
-            ' ilike $1) order by lower(display),id limit 100 offset $2',
-          '%' + str(b.search || '', 80, true) + '%',
-          offset,
-        ),
-      })
-    }
-    if (a === 'photos') {
-      check(Array.isArray(b.ids) && b.ids.length > 0 && b.ids.length <= 4)
-      const ids = [...new Set(b.ids.map(number))]
-      return reply({
-        photos: await q(
-          'select id,image,expires from content where id=any($1::int[]) and image is not null and expires>now()',
-          ids,
-        ),
-      })
-    }
     if (a === 'image') {
       const row = await one(
         'select image from content where id=$1 and expires>now()',
@@ -843,38 +915,6 @@ export default async function api(req, ctx) {
       )
       check(row?.image, 'Photo expired.', 404)
       return reply(row)
-    }
-    if (a === 'list') {
-      let where = ['c.expires>now()'],
-        args = [m.id],
-        add = (v) => '$' + args.push(v)
-      if (b.room) where.push('c.room=' + add(number(b.room)))
-      else if (b.parent) where.push('c.parent=' + add(number(b.parent)))
-      else where.push('c.room is null and c.parent is null')
-      if (b.id) where.push('c.id=' + add(number(b.id)))
-      if (b.before) where.push('c.id<' + add(number(b.before)))
-      if (b.after) where.push('c.id>' + add(number(b.after)))
-      if (b.search) {
-        const p = add('%' + str(b.search, 80) + '%')
-        where.push('(c.body ilike ' + p + ' or m.display ilike ' + p + ')')
-      }
-      if (b.saved)
-        where.push(
-          "exists(select 1 from reactions r where r.item=c.id and r.member=$1 and r.kind='bookmark')",
-        )
-      if (b.author)
-        where.push(
-          '(c.author=' +
-            add(str(b.author, 36)) +
-            ' or exists(select 1 from reactions r where r.item=c.id and r.member=$' +
-            args.length +
-            " and r.kind='repost'))",
-        )
-      const rows = await q(
-        timeline(where.join(' and '), '$1', !!b.after),
-        ...args,
-      )
-      return reply({ rows: b.after ? rows.reverse() : rows })
     }
     if (a === 'react') {
       const id = number(b.id),

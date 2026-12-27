@@ -26,7 +26,7 @@ If any tags collide or the existing tables differ from schema.sql, stop and revi
 
 ## What changes
 
-- Members gain optional phone and portrait references and JSON preferences. DOB and login email remain in their existing columns. Announcements default to off. Other members receive no phone, date of birth, login address or password data.
+- Members gain optional phone and portrait references and JSON preferences. DOB and login email remain in their existing columns. Announcements default to off. The Members detail view returns phone and full birth date only for fields the member opts to share. These flags use the existing preferences column. The directory list never receives either field. Login addresses and password data stay out of both views.
 - A unique index gives each account a short mention identifier. Portraits are fetched separately. Rooms gain an optional logo.
 - Content gains nullable edit time, retry identifier and quoted-item reference. Deleting a quoted message clears that reference. Existing thread, room and expiry relationships stay intact. A unique author and request identifier pair deduplicates retried sends while the item exists.
 - New tables hold compressed portraits, typing status, recent security events and session-bound Web Push subscriptions. The existing cleanup function remains unchanged. The scheduled application job also clears elapsed typing indicators and security events older than seven days.

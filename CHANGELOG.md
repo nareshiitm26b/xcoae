@@ -1,5 +1,11 @@
 # XCoAE 1.2 Pro
 
+## Preview update
+
+- Recent feeds and discussions render from tab memory while the server checks for changes. Home preloads the personal feed. Sending shows a pending status until confirmation.
+- Opening a row in Members shows profile details only. Phone and date of birth have separate sharing switches under Edit profile.
+- The update adds lib/pages.js and tests/pages.test.mjs. It uses the existing 1.2 schema.
+
 ## What changed
 
 - Startup now shows the XCoAE logo and progress while retrieving the session. It ends as soon as the page is ready. The synthetic college banner has been removed.

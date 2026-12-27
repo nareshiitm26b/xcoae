@@ -187,6 +187,8 @@ try {
   await wait('.profile img.ready')
   await act('editProfile')
   await fill('phone', '1234567890')
+  await page.check('[name=showPhone]')
+  await page.check('[name=showDob]')
   await fill('bio', 'Alumni association')
   await fill('dob', '2001-03-10')
   await fill('email', 'new@example.test')
@@ -206,9 +208,57 @@ try {
   await fill('filter', 'XCoAE')
   await submit('directory')
   await wait('#directoryList .member:only-child')
+  const directoryStart = f.calls.length
   await click('.member')
   await wait('.profile h2:has-text("XCoAE")')
-  assert.equal(await page.locator('.profile details').count(), 0)
+  await wait('.memberCard dd:has-text("Not shared")')
+  assert.equal(
+    await page.locator('.profile details,#items,#composer,article').count(),
+    0,
+  )
+  assert.equal(f.calls.slice(directoryStart).includes('list'), false)
+  await click('.top [aria-label=Back]')
+  await wait('#directoryList .member:only-child')
+  assert.equal(await page.inputValue('[name=filter]'), 'XCoAE')
+  await fill('filter', 'Sample Graduate')
+  await submit('directory')
+  await click('.member:has-text("Sample Graduate")')
+  await wait('.memberCard dd:has-text("1234567890")')
+  await wait('.memberCard dd:has-text("2001")')
+  assert.equal(await page.locator('#items,#composer,article').count(), 0)
+  await nav('profile')
+  await wait('#items article')
+  await nav('home')
+  await wait('#items article')
+  // Hold list requests entirely. Cached tabs and the tapped post must render
+  // before any response arrives. A late tab response must not replace the thread.
+  let release
+  const gate = new Promise((r) => {
+    release = r
+  })
+  await page.route('**/functions/api', async (route) => {
+    if (route.request().postDataJSON().action === 'list') await gate
+    await route.continue()
+  })
+  try {
+    for (const target of ['profile', 'home']) {
+      await nav(target)
+      await page.waitForSelector(
+        '[data-view="' + target + '"].stream #items article',
+        { timeout: 1500 },
+      )
+    }
+    await act('thread')
+    await page.waitForSelector('#original article', { timeout: 1500 })
+    assert.equal(await page.locator('#original .pending').count(), 0)
+  } finally {
+    release()
+  }
+  await wait('#items article')
+  await page.unroute('**/functions/api')
+  console.log(
+    'Directory-only profiles, shared contact details and instant tab and thread rendering passed',
+  )
   await nav('home')
   await wait('article')
   await act('revise')
