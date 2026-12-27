@@ -1,3 +1,51 @@
+import { deployment } from '../../lib/release.mjs'
+import { previewConnection } from '../../lib/preview.mjs'
+import {
+  tagSQL,
+  profileFields,
+  infoSQL,
+  startSQL,
+  timeline,
+  writeSQL,
+  categories,
+  prefs,
+  handle,
+  alertsSQL,
+  birthdaysSQL,
+} from '../../lib/activity.mjs'
+import { deliver, publicKey, validDevice } from '../../lib/push.mjs'
+let cachedClient, cachedURL
+function database() {
+  let value = process.env.DATABASE_URL
+  if (deployment.context === 'deploy-preview') {
+    try {
+      value = previewConnection(process.env.XCOAE_PREVIEW_DATABASE_URL || value)
+    } catch {
+      check(
+        false,
+        'Isolated preview database unavailable. Check the preview configuration.',
+        503,
+      )
+    }
+  }
+  if (!cachedClient || cachedURL !== value) {
+    cachedClient = neon(value)
+    cachedURL = value
+  }
+  return cachedClient
+}
+function mini(photo) {
+  check(
+    typeof photo === 'string' &&
+      photo.length <= 36000 &&
+      /^data:image\/(webp;base64,UklGR|jpeg;base64,\/9j\/)[A-Za-z0-9+/]+={0,2}$/.test(
+        photo,
+      ) &&
+      photo.length > 50,
+    'Choose a smaller profile photo.',
+  )
+  return photo
+}
 import { neon } from '@neondatabase/serverless'
 import {
   generateRegistrationOptions,
@@ -8,7 +56,17 @@ import {
 import { rand, digest, hash, matches } from '../../lib/security.mjs'
 // A canonical origin is shared by both portals. Never trust a caller-supplied Host as the RP ID.
 function portalURL(ctx) {
-  const value = process.env.PORTAL_ORIGIN || process.env.URL || ctx.site?.url
+  check(
+    ['production', 'deploy-preview', 'dev', 'local'].includes(
+      deployment.context,
+    ),
+    'Use the pull request preview or the main website.',
+    403,
+  )
+  const value =
+    deployment.context === 'deploy-preview'
+      ? deployment.origin
+      : process.env.PORTAL_ORIGIN || process.env.URL || ctx.site?.url
   check(value, 'Set PORTAL_ORIGIN to the published site address.', 503)
   const site = new URL(value)
   check(
@@ -86,13 +144,25 @@ const pub = (m) => ({
   temporary: m.temporary,
   admin: m.admin,
   email: m.email,
+  phone: m.phone || '',
+  dob: m.dob instanceof Date ? m.dob.toISOString().slice(0, 10) : m.dob || '',
+  portrait: m.portrait,
+  preferences: prefs(m.preferences),
 })
 export default async function api(req, ctx) {
   const headers = {
     'Cache-Control': 'private, no-store',
     'X-Content-Type-Options': 'nosniff',
   }
-  const reply = (data) => Response.json(data, { headers })
+  const start = performance.now(),
+    times = []
+  const reply = (data) => {
+    headers['Server-Timing'] = [
+      ...times.map((ms, i) => 'db' + (i + 1) + ';dur=' + ms),
+      'handler;dur=' + (performance.now() - start).toFixed(1),
+    ].join(', ')
+    return Response.json(data, { headers })
+  }
   let cookie = '__Host-coae'
   const setToken = (value, age) => {
     headers['Set-Cookie'] =
@@ -135,12 +205,51 @@ export default async function api(req, ctx) {
       .map((t) => t.trim())
       .find((t) => t.startsWith(cookie + '='))
       ?.slice(cookie.length + 1)
-    if (a === 'me' && !rawToken) return reply({ me: null })
-    check(ctx.db || process.env.DATABASE_URL, unavailable, 503)
-    const db = ctx.db || neon(process.env.DATABASE_URL)
-    const q = (s, ...v) => run(db, s, v),
+    if (deployment.context === 'deploy-preview') database()
+    if (['start', 'me'].includes(a) && !rawToken) return reply({ me: null })
+    check(
+      ctx.db ||
+        process.env.DATABASE_URL ||
+        deployment.context === 'deploy-preview',
+      unavailable,
+      503,
+    )
+    const db = ctx.db || database()
+    const q = async (s, ...v) => {
+        const t = performance.now()
+        try {
+          return await run(db, s, v)
+        } finally {
+          times.push((performance.now() - t).toFixed(1))
+        }
+      },
       one = async (...args) => (await q(...args))[0]
     const token = digest(rawToken || '')
+    async function notify(id, event) {
+      if (!publicKey()) return
+      const task = deliver(q, id, event).catch(() =>
+        console.warn('Push delivery unavailable'),
+      )
+      if (ctx.waitUntil) ctx.waitUntil(task)
+      else await task
+    }
+    async function security(id, event) {
+      await q(
+        'insert into security_events(member,event) values($1,$2)',
+        id,
+        event,
+      )
+        .then(() => notify(id, { security: true }))
+        .catch(() => console.warn('Security activity unavailable'))
+    }
+    if (a === 'start') {
+      const user = await one(startSQL, token, staff, b.home === true)
+      if (!user) {
+        setToken('', 0)
+        return reply({ me: null })
+      }
+      return reply({ me: pub(user), info: user.info, rows: user.feed })
+    }
     const limit = async (key, max, seconds) => {
       const row = await one(
         "insert into limits(bucket,expires) values($1,now()+$2::int*interval '1 second') on conflict(bucket) do update set hits=case when limits.expires<=now() then 1 else limits.hits+1 end,expires=case when limits.expires<=now() then excluded.expires else limits.expires end returning hits",
@@ -163,6 +272,11 @@ export default async function api(req, ctx) {
         m.temporary,
       )
       setToken(value, m.temporary ? 900 : 604800)
+      if (!m.temporary)
+        await security(
+          m.id,
+          a === 'authEnd' ? 'Passkey sign-in' : 'Password sign-in',
+        )
       return reply({ me: pub(m) })
     }
     async function challenge(kind, options, member = null) {
@@ -310,6 +424,7 @@ export default async function api(req, ctx) {
       )
       check(updated, 'Please sign in again.', 401)
       setToken(newToken, 604800)
+      await security(m.id, 'Password changed')
       return reply({ me: pub(updated) })
     }
     check(!m.temporary, 'Change your temporary password first.', 403)
@@ -385,45 +500,228 @@ export default async function api(req, ctx) {
         'Please sign in again.',
         401,
       )
+      await security(m.id, 'Passkey added')
       return reply({})
     }
     if (a === 'forget') {
-      await q(
-        'delete from keys where id=$1 and member=$2',
-        str(b.id, 1500),
+      if (
+        await one(
+          'delete from keys where id=$1 and member=$2 returning id',
+          str(b.id, 1500),
+          m.id,
+        )
+      )
+        await security(m.id, 'Passkey removed')
+      return reply({})
+    }
+    if (a === 'tag') {
+      const key = str(b.tag, 12)
+      check(/^[a-f0-9]{12}$/.test(key))
+      return reply({
+        person: await one(
+          'select ' +
+            profileFields +
+            ' from members m where active and not temporary and ' +
+            tagSQL +
+            '=$1',
+          key,
+        ),
+      })
+    }
+    if (a === 'profile') {
+      const address = b.email === undefined ? m.email : email(b.email)
+      const phone = str(b.phone ?? m.phone ?? '', 24, true)
+      check(
+        !phone ||
+          (/^\+?[\d ()-]{7,24}$/.test(phone) &&
+            phone.replace(/\D/g, '').length >= 7),
+        'Enter a valid phone number.',
+      )
+      const dob = b.dob === undefined ? pub(m).dob : str(b.dob, 10, true)
+      check(
+        (!dob && !m.dob) ||
+          (/^\d{4}-\d\d-\d\d$/.test(dob) &&
+            dob > '1900-01-01' &&
+            Date.parse(dob) < Date.now() &&
+            new Date(dob).toISOString().slice(0, 10) === dob),
+        'Check your date of birth.',
+      )
+      if (address !== m.email) {
+        await limit('pw' + m.id, 8, 600)
+        check(
+          await matches(password(b.current), m.pw),
+          'Confirm your password to change email.',
+          403,
+        )
+      }
+      const updated = await one(
+        `update members set display=$1,bio=$2,email=$3,dob=$4,phone=$5 where id=$6 and active and version=$7 returning *,dob::text as dob_text`,
+        str(b.display, 48),
+        str(b.bio, 160, true),
+        address,
+        dob || null,
+        phone,
         m.id,
+        m.version,
+      )
+      check(updated, 'Please sign in again.', 401)
+      if (address !== m.email) await security(m.id, 'Sign-in email changed')
+      return reply({ me: pub({ ...updated, dob: updated.dob_text }) })
+    }
+    if (a === 'portrait') {
+      const photo = b.photo === null ? null : mini(b.photo)
+      const result = photo
+        ? await one(
+            `with up as (insert into portraits(member,revision,photo) values($1,gen_random_uuid(),$2)
+      on conflict(member) do update set revision=excluded.revision,photo=excluded.photo returning revision)
+      update members set portrait=up.revision from up where id=$1 returning portrait`,
+            m.id,
+            photo,
+          )
+        : await one(
+            'with removed as (delete from portraits where member=$1) update members set portrait=null where id=$1 returning portrait',
+            m.id,
+          )
+      return reply(result)
+    }
+    if (a === 'portraits') {
+      check(Array.isArray(b.ids) && b.ids.length <= 32)
+      return reply({
+        photos: await q(
+          'select revision,photo from portraits where revision=any($1::uuid[])',
+          b.ids,
+        ),
+      })
+    }
+    if (a === 'preferences') {
+      const options = {}
+      for (const k of categories) {
+        check(typeof b[k] === 'boolean')
+        options[k] = b[k]
+      }
+      await q(
+        'update members set preferences=$1::jsonb where id=$2',
+        JSON.stringify(options),
+        m.id,
+      )
+      return reply({ preferences: options })
+    }
+    if (a === 'device')
+      return reply({
+        key: publicKey(),
+        enabled: !!(await one(
+          'select 1 from devices where session_token=$1',
+          token,
+        )),
+      })
+    if (a === 'subscribe') {
+      if (b.device === null) {
+        await q('delete from devices where session_token=$1', token)
+        return reply({})
+      }
+      check(
+        publicKey() && validDevice(b.device),
+        'This notification provider is unavailable.',
+      )
+      await limit('device' + m.id, 10, 600)
+      await q(
+        'insert into devices(endpoint,session_token,keys) values($1,$2,$3) on conflict(endpoint) do update set session_token=excluded.session_token,keys=excluded.keys',
+        b.device.endpoint,
+        token,
+        JSON.stringify({
+          auth: b.device.keys.auth,
+          p256dh: b.device.keys.p256dh,
+        }),
       )
       return reply({})
     }
-    if (a === 'profile') {
-      const updated = await one(
-        'update members set display=$1,bio=$2 where id=$3 returning *',
-        str(b.display, 48),
-        str(b.bio, 160, true),
+    if (a === 'alerts') {
+      const opts = prefs(m.preferences)
+      const [events, birthdays] = await Promise.all([
+        q(
+          alertsSQL,
+          m.id,
+          '@' + handle(m.id) + '\\M',
+          opts.mentions,
+          opts.groups,
+          opts.posts,
+          opts.security,
+        ),
+        opts.birthdays ? q(birthdaysSQL, m.id) : [],
+      ])
+      return reply({ events, birthdays })
+    }
+    if (a === 'revise') {
+      const body = str(b.body, 2000, true)
+      const row = await one(
+        `update content set body=$1,edited=now() where id=$2 and author=$3 and expires>now() and (room is null or length($1)<=1000) and (image is not null or $1<>'') returning id,body,edited`,
+        body,
+        number(b.id),
         m.id,
       )
-      return reply({ me: pub(updated) })
-    }
-    if (a === 'info')
-      return reply(
-        await one(
-          'select hours,(select count(*)::int from members where active and not admin) as total,(select json_agg(rooms order by id) from rooms) as rooms from settings',
-        ),
+      check(
+        row,
+        'Only your own active messages can be edited. Add text or keep a photo.',
+        403,
       )
+      return reply(row)
+    }
+    if (a === 'typing') {
+      await limit('typing' + m.id, 45, 60)
+      await q(
+        "insert into typing(member,room,until_time) values($1,$2,now()+interval '6 seconds') on conflict(member) do update set room=$2,until_time=excluded.until_time",
+        m.id,
+        number(b.room),
+      )
+      return reply({})
+    }
+    if (a === 'pulse' || a === 'updates') {
+      // Compare just the visible IDs and edit times. No unchanged message bodies in a poll.
+      const visible = b.visible ?? []
+      check(Array.isArray(visible) && visible.length <= 30)
+      const target = a === 'pulse' ? number(b.room) : null
+      const row = await one(
+        `select array(select m.display from typing t join members m on m.id=t.member where m.active and not m.temporary and t.room=$1 and t.until_time>now() and m.id<>$2 and not exists(select 1 from content c where c.room=t.room and c.author=t.member and c.created>t.until_time-interval '6 seconds') limit 3) as typing,
+      (select coalesce(json_object_agg(c.id,c.edited),'{}') from content c where c.id=any($4::int[]) and c.room is not distinct from $1 and c.parent is null and c.expires>now()) as visible,
+      (select coalesce(json_agg(p),'[]') from (${timeline((target ? 'c.room=$1' : 'c.room is null and c.parent is null') + ' and c.id>$3 and c.expires>now()', '$2', true)}) p) as rows`,
+        target,
+        m.id,
+        b.after ? number(b.after) : 0,
+        visible.map(number),
+      )
+      return reply(row)
+    }
+    if (a === 'group')
+      return reply(
+        (await one(
+          'select id,name,logo from rooms where id=$1',
+          number(b.room),
+        )) || {},
+      )
+    if (a === 'info') return reply(await one(infoSQL))
     if (a === 'person')
       return reply({
         person: await one(
-          'select id,display,bio,batch,admin from members where active and not temporary and id=$1',
+          'select ' +
+            profileFields +
+            ' from members m where active and not temporary and id=$1',
           b.id,
         ),
       })
-    if (a === 'people')
+    if (a === 'people') {
+      const offset = b.offset ? number(b.offset) : 0
       return reply({
         people: await q(
-          'select id,display,bio,batch,admin from members where active and not temporary and (display ilike $1 or batch ilike $1) order by display limit 100',
+          'select ' +
+            profileFields +
+            ' from members m where active and not temporary and (display ilike $1 or batch ilike $1 or ' +
+            tagSQL +
+            ' ilike $1) order by lower(display),id limit 100 offset $2',
           '%' + str(b.search || '', 80, true) + '%',
+          offset,
         ),
       })
+    }
     if (a === 'photos') {
       check(Array.isArray(b.ids) && b.ids.length > 0 && b.ids.length <= 4)
       const ids = [...new Set(b.ids.map(number))]
@@ -469,16 +767,14 @@ export default async function api(req, ctx) {
             " and r.kind='repost'))",
         )
       const rows = await q(
-        "select c.id,c.author,c.created,c.expires,c.body,c.image is not null as photo,m.display,m.batch,m.admin,(select count(*)::int from content t where t.parent=c.id and t.expires>now()) as replies,(select count(*)::int from reactions r where item=c.id and kind='like') as likes,(select count(*)::int from reactions r where item=c.id and kind='repost') as reposts,array(select kind from reactions where item=c.id and member=$1) as mine from content c join members m on c.author=m.id where " +
-          where.join(' and ') +
-          ' order by c.id desc limit 30',
+        timeline(where.join(' and '), '$1', !!b.after),
         ...args,
       )
-      return reply({ rows })
+      return reply({ rows: b.after ? rows.reverse() : rows })
     }
     if (a === 'write') {
       check(!(b.room && b.parent))
-      await limit('post' + m.id, 35, 60)
+
       const body = str(b.body, b.room ? 1000 : 2000, true),
         image = b.image || null
       if (image) {
@@ -501,16 +797,56 @@ export default async function api(req, ctx) {
         await limit('images' + m.id, 20, 3600)
       }
       check(image || body, 'Write a message or attach a photo.')
-      const row = await one(
-        "insert into content(author,body,image,room,parent,expires) select $1,$2,$3,$4,$5,least(now()+hours*interval '1 hour',p.expires) from settings left join content p on p.id=$5 where $5::int is null or (p.room is null and p.parent is null and p.expires>now()) returning id,expires",
+      const parent = b.parent ? number(b.parent) : null,
+        room = b.room ? number(b.room) : null,
+        quoted = b.quoted ? number(b.quoted) : null
+      check(!quoted || parent || room)
+      const key = b.requestId ? str(b.requestId, 36) : null
+      let row = await one(
+        writeSQL,
         m.id,
         body,
         image,
-        b.room ? number(b.room) : null,
-        b.parent ? number(b.parent) : null,
+        room,
+        parent,
+        digest('post' + m.id),
+        key,
+        quoted,
       )
-      check(row, 'This post is no longer available.')
-      return reply(row)
+      const fresh = !!row.id
+      if (!fresh && key) {
+        const existing = await one(
+          'select id,created,expires,body from content where author=$1 and request_id=$2 and room is not distinct from $3 and parent is not distinct from $4 and body=$5 and image is not distinct from $6 and quoted is not distinct from $7 and expires>now()',
+          m.id,
+          key,
+          room,
+          parent,
+          body,
+          image,
+          quoted,
+        )
+        if (existing) row = existing
+      }
+      check(!row.hits || row.hits <= 35, 'Too many posts. Wait a minute.', 429)
+      check(row.id, 'The original message expired or was removed.')
+      if (fresh) await notify(m.id, { room, parent, body })
+      return reply({
+        id: row.id,
+        author: m.id,
+        display: m.display,
+        batch: m.batch,
+        portrait: m.portrait,
+        admin: m.admin,
+        created: row.created,
+        expires: row.expires,
+        body,
+        photo: !!image,
+        mine: [],
+        likes: 0,
+        reposts: 0,
+        replies: 0,
+        quote: row.quote,
+      })
     }
     if (a === 'react') {
       const id = number(b.id),
@@ -551,6 +887,16 @@ export default async function api(req, ctx) {
       return reply({})
     }
     check(m.admin, 'Access denied.', 403)
+    if (a === 'logo') {
+      check(
+        await one(
+          'update rooms set logo=$1 where id=$2 returning id',
+          b.photo === null ? null : mini(b.photo),
+          number(b.room),
+        ),
+      )
+      return reply({})
+    }
     if (a === 'members')
       return reply({
         members: await q(

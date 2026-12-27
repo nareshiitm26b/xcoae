@@ -1,3 +1,4 @@
+import { maintain } from './lib/maintenance.mjs'
 import api from './netlify/functions/api.mjs'
 import pg from 'pg'
 import { parseTriggerDelivery } from '@neon/functions/triggers'
@@ -31,7 +32,7 @@ const allowed = new Set([
   '/icon-192.png',
   '/icon-512.png',
   '/icon-maskable-512.png',
-  '/campus.webp',
+
   '/inter.woff2',
   '/Inter-license.txt',
   '/badge-96.png',
@@ -49,7 +50,7 @@ export default {
     if (path === '/cleanup' && request.method === 'POST') {
       const verified = await parseTriggerDelivery(request)
       if (!verified.ok) return new Response(null, { status: 403 })
-      await db.query('select cleanup()')
+      await maintain(db)
       return new Response(null, { status: 204 })
     }
     if (path === '/') path = '/index.html'

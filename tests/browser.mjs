@@ -131,7 +131,7 @@ try {
   const alumni = (page = await portal(false))
   await shot('mobile')
   const password = await signin(alumniEmail, temp, false)
-  await page.setInputFiles('#file', 'public/campus.webp')
+  await page.setInputFiles('#file', 'public/icon-512.png')
   await wait('#preview img')
   await fill('body', 'Campus weekend')
   await submit('composer')
@@ -178,6 +178,136 @@ try {
   console.log(
     'Photo upload, reuse, zoom, likes, bookmarks, replies, chat, search passed',
   )
+  // Exercise profile privacy, directory, notification settings, edits and chat as two sessions.
+  await nav('profile')
+  await act('portrait')
+  await page.setInputFiles('dialog input[type=file]', 'public/icon-192.png')
+  await wait('#miniPreview:not([hidden])')
+  await submit('portrait')
+  await wait('.profile img.ready')
+  await act('editProfile')
+  await fill('phone', '1234567890')
+  await fill('bio', 'Alumni association')
+  await fill('dob', '2001-03-10')
+  await fill('email', 'new@example.test')
+  await fill('current', password)
+  await submit('editProfile')
+  await wait('.profile p:has-text("Alumni association")')
+  await shot('profile')
+  await act('menu')
+  await click('dialog [data-act=notifications]')
+  await wait('#preferences')
+  await page.locator('[name=shareBirthday]').check()
+  await submit('preferences')
+  await page.waitForSelector('dialog', { state: 'hidden' })
+  await click('.top [data-view=directory]')
+  await wait('.member')
+  await shot('directory')
+  await fill('filter', 'XCoAE')
+  await submit('directory')
+  await wait('#directoryList .member:only-child')
+  await click('.member')
+  await wait('.profile h2:has-text("XCoAE")')
+  assert.equal(await page.locator('.profile details').count(), 0)
+  await nav('home')
+  await wait('article')
+  await act('revise')
+  await fill('message', 'Updated memory')
+  await submit('revise')
+  await wait('article .body:has-text("Updated memory")')
+  await act('thread')
+  await wait('#items article')
+  await act('quote')
+  await fill('body', 'Follow-up reply')
+  await submit('composer')
+  await wait('#items article blockquote')
+  await shot('thread')
+  await nav('chat')
+  await wait('.bubble')
+  await act('quote')
+  await fill('body', 'Thanks @X')
+  await wait('#suggest button')
+  await click('#suggest button')
+  await submit('composer')
+  await wait('article .tag')
+  await shot('atti')
+  await page.setViewportSize({ width: 320, height: 670 })
+  assert.ok(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+    'Chat overflow',
+  )
+  await page.setViewportSize({ width: 375, height: 812 })
+  page = admin
+  await click('.top [data-view=alerts]')
+  await wait('.event:has-text("mentioned you")')
+  await click('.event:has-text("mentioned you")')
+  await wait('article .tag')
+  await click('.chatHead [data-act=group]')
+  await act('logo')
+  await page.setInputFiles('dialog input[type=file]', 'public/icon-192.png')
+  await wait('#miniPreview:not([hidden])')
+  await submit('logo')
+  await wait('.groupLogo img')
+  await fill('body', 'Atti group news')
+  await submit('composer')
+  await alumni.waitForSelector('.body:has-text("Atti group news")')
+  await click('.outgoing [data-act=revise]')
+  await fill('message', 'Edited group message')
+  await submit('revise')
+  await alumni.waitForSelector('.body:has-text("Edited group message")')
+  await click('.outgoing [data-act=remove]')
+  await alumni.waitForSelector('.body:has-text("Edited group message")', {
+    state: 'detached',
+  })
+  page = alumni
+  await nav('home')
+  await wait('article')
+  // Simulate a lost response after a real commit, then retry the identical send.
+  await page.route('**/functions/api', async (route) => {
+    if (route.request().postDataJSON().action === 'write') {
+      await route.fetch()
+      await route.abort()
+      return
+    }
+    await route.continue()
+  })
+  await fill('body', 'Retry check')
+  await submit('composer')
+  await wait('#composer [type=submit]:enabled')
+  assert.equal(
+    await page.locator('#composer textarea').inputValue(),
+    'Retry check',
+  )
+  assert.equal(await page.locator('.body:has-text("Retry check")').count(), 0)
+  await page.unroute('**/functions/api')
+  await submit('composer')
+  await wait('.body:has-text("Retry check")')
+  assert.equal(
+    (await f.client.query("select id from content where body='Retry check'"))
+      .length,
+    1,
+  )
+  await click('[data-act=remove]')
+  await page.waitForSelector('.body:has-text("Retry check")', {
+    state: 'detached',
+  })
+  await page.route('**/functions/api', async (route) => {
+    if (route.request().postDataJSON().action === 'list') return route.abort()
+    await route.continue()
+  })
+  await nav('saved')
+  await wait('#items .empty:has-text("Could not load")')
+  await page.unroute('**/functions/api')
+  await click('#items [data-act=reload]')
+  await wait('article')
+  await nav('home')
+  await wait('article')
+  console.log(
+    'Directory, photo, contact details, settings, quoted replies, mentions, group logo, receiving and failed-request recovery passed',
+  )
+
   await f.db.exec("update sessions set fresh=now()-interval '20 minutes'")
   await nav('profile')
   await act('security')
@@ -222,6 +352,7 @@ try {
   assert.deepEqual(errors, [])
 } catch (e) {
   console.error('Last calls:', f?.calls.slice(-10))
+  if (page) await shot('error')
   if (page)
     console.error(
       'UI:',
