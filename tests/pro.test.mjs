@@ -69,7 +69,16 @@ test('upgrade preserves existing content and credentials. New writes, profiles a
   await call('list', {}, 2, 401)
   await call('write', { body: ' ' }, 0, 400)
   const payload = { body: 'Test message', requestId: crypto.randomUUID() }
+  await call('write', payload, 2, 401)
+  await call('pulse', { room: 1 }, 2, 401)
+  await f.db.exec('update members set temporary=true where not admin')
+  await call('write', payload, 0, 403)
+  await f.db.exec('update members set temporary=false where not admin')
   const item = await call('write', payload)
+  const [quota] = await q('select hits from limits where bucket=$1', [
+    digest('post' + user.id),
+  ])
+  assert.equal(quota.hits, 1)
   assert.equal((await call('write', payload)).id, item.id)
   assert.equal((await q('select count(*)::int as n from content'))[0].n, 36)
   await call('revise', { id: item.id, body: 'No' }, 1, 403)

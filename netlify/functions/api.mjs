@@ -5,6 +5,7 @@ import {
   profileFields,
   infoSQL,
   startSQL,
+  sessionViewer,
   timeline,
   writeSQL,
   categories,
@@ -264,19 +265,24 @@ export default async function api(req, ctx) {
     }
     async function sign(m) {
       const value = rand()
-      await q(
-        "insert into sessions(token,member,version,expires) values($1,$2,$3,case when $4::boolean then now()+interval '15 minutes' else now()+interval '7 days' end)",
+      const session = await one(
+        `with issued as (
+        insert into sessions(token,member,version,expires)
+        select $1,id,version,case when temporary then now()+interval '15 minutes' else now()+interval '7 days' end
+        from members where id=$2 and version=$3 and active and admin=$4 and temporary=$5 and (not temporary or valid_until>now())
+        returning member
+      ), recorded as (insert into security_events(member,event) select member,$6 from issued where not $5::boolean)
+      select member from issued`,
         digest(value),
         m.id,
         m.version,
+        staff,
         m.temporary,
+        a === 'authEnd' ? 'Passkey sign-in' : 'Password sign-in',
       )
+      check(session, 'Sign-in details changed. Please try again.', 403)
       setToken(value, m.temporary ? 900 : 604800)
-      if (!m.temporary)
-        await security(
-          m.id,
-          a === 'authEnd' ? 'Passkey sign-in' : 'Password sign-in',
-        )
+      if (!m.temporary) await notify(m.id, { security: true })
       return reply({ me: pub(m) })
     }
     async function challenge(kind, options, member = null) {
@@ -310,17 +316,31 @@ export default async function api(req, ctx) {
       setToken('', 0)
       return reply({})
     }
-    if (['login', 'authStart', 'authEnd'].includes(a))
+    if (['authStart', 'authEnd'].includes(a))
       await limit('auth:' + ctx.ip, 90, 600)
     if (a === 'login') {
       const id = email(b.email),
         pw = password(b.password)
-      await limit('login:' + ctx.ip + ':' + id, 10, 600)
-      const m = await one(
-        'select * from members where email=$1 and active and admin=$2 and (not temporary or valid_until>now())',
-        id,
-        b.staff === true,
+      const attempt = await one(
+        `with traffic as (
+        insert into limits(bucket,expires) values($1,now()+interval '600 seconds')
+        on conflict(bucket) do update set hits=case when limits.expires<=now() then 1 else limits.hits+1 end,expires=case when limits.expires<=now() then excluded.expires else limits.expires end returning hits
+      ), account as (
+        insert into limits(bucket,expires) select $2,now()+interval '600 seconds' from traffic where hits<=90
+        on conflict(bucket) do update set hits=case when limits.expires<=now() then 1 else limits.hits+1 end,expires=case when limits.expires<=now() then excluded.expires else limits.expires end returning hits
       )
+      select account.hits, (select row_to_json(candidate) from (select id,display,email,admin,temporary,pw,version,dob::text,batch,bio,phone,preferences,portrait from members where email=$3 and active and admin=$4 and (not temporary or valid_until>now())) candidate) as candidate from account`,
+        digest('auth:' + ctx.ip),
+        digest('login:' + ctx.ip + ':' + id),
+        id,
+        staff,
+      )
+      check(
+        attempt && attempt.hits <= 10,
+        'Too many attempts. Please wait and try again.',
+        429,
+      )
+      const m = attempt.candidate
       const correct = await matches(
         pw,
         m?.pw || '0000000000000000000000.' + '0'.repeat(86),
@@ -385,6 +405,106 @@ export default async function api(req, ctx) {
         'Retry passkey sign-in.',
       )
       return sign(m)
+    }
+    if (a === 'write') {
+      check(!(b.room && b.parent))
+
+      const body = str(b.body, b.room ? 1000 : 2000, true),
+        image = b.image || null
+      if (image) {
+        check(
+          typeof image === 'string' &&
+            image.length <= 480000 &&
+            /^data:image\/(?:webp;base64,UklGR|jpeg;base64,\/9j\/)[A-Za-z0-9+/]+={0,2}$/.test(
+              image,
+            ),
+          'Invalid or oversized photo.',
+        )
+        const bytes = Buffer.from(image.split(',')[1], 'base64')
+        check(
+          bytes.length > 12 &&
+            (image.startsWith('data:image/jpeg;')
+              ? bytes[0] === 255 && bytes[1] === 216
+              : bytes.toString('ascii', 8, 12) === 'WEBP'),
+          'Invalid photo format.',
+        )
+        const uploader = await one(sessionViewer('$1', '$2'), token, staff)
+        check(uploader, 'Please sign in again.', 401)
+        check(!uploader.temporary, 'Change your temporary password first.', 403)
+        await limit('images' + uploader.id, 20, 3600)
+      }
+      check(image || body, 'Write a message or attach a photo.')
+      const parent = b.parent ? number(b.parent) : null,
+        room = b.room ? number(b.room) : null,
+        quoted = b.quoted ? number(b.quoted) : null
+      check(!quoted || parent || room)
+      const key = b.requestId ? str(b.requestId, 36) : null
+      let row = await one(
+        writeSQL,
+        token,
+        body,
+        image,
+        room,
+        parent,
+        staff,
+        key,
+        quoted,
+      )
+      const m = row?.actor
+      check(m && m.admin === staff, 'Please sign in again.', 401)
+      check(!m.temporary, 'Change your temporary password first.', 403)
+      const fresh = !!row.id
+      if (!fresh && key) {
+        const existing = await one(
+          'select id,created,expires,body from content where author=$1 and request_id=$2 and room is not distinct from $3 and parent is not distinct from $4 and body=$5 and image is not distinct from $6 and quoted is not distinct from $7 and expires>now()',
+          m.id,
+          key,
+          room,
+          parent,
+          body,
+          image,
+          quoted,
+        )
+        if (existing) row = existing
+      }
+      check(!row.hits || row.hits <= 35, 'Too many posts. Wait a minute.', 429)
+      check(row.id, 'The original message expired or was removed.')
+      if (fresh) await notify(m.id, { room, parent, body })
+      return reply({
+        id: row.id,
+        author: m.id,
+        display: m.display,
+        batch: m.batch,
+        portrait: m.portrait,
+        admin: m.admin,
+        created: row.created,
+        expires: row.expires,
+        body,
+        photo: !!image,
+        mine: [],
+        likes: 0,
+        reposts: 0,
+        replies: 0,
+        quote: row.quote,
+      })
+    }
+    if (a === 'pulse' || a === 'updates') {
+      // Compare just the visible IDs and edit times. No unchanged message bodies in a poll.
+      const visible = b.visible ?? []
+      check(Array.isArray(visible) && visible.length <= 30)
+      const target = a === 'pulse' ? number(b.room) : null
+      const row = await one(
+        `select array(select m.display from typing t join members m on m.id=t.member where m.active and not m.temporary and t.room=$1 and t.until_time>now() and m.id<>viewer.id and not exists(select 1 from content c where c.room=t.room and c.author=t.member and c.created>t.until_time-interval '6 seconds') limit 3) as typing,
+      (select coalesce(json_object_agg(c.id,c.edited),'{}') from content c where c.id=any($4::int[]) and c.room is not distinct from $1 and c.parent is null and c.expires>now()) as visible,
+      (select coalesce(json_agg(p),'[]') from (${timeline((target ? 'c.room=$1' : 'c.room is null and c.parent is null') + ' and c.id>$3 and c.expires>now()', 'viewer.id', true)}) p) as rows from (${sessionViewer('$2', '$5')}) viewer where not viewer.temporary`,
+        target,
+        token,
+        b.after ? number(b.after) : 0,
+        visible.map(number),
+        staff,
+      )
+      check(row, 'Please sign in again.', 401)
+      return reply(row)
     }
     const m = await one(
       "select m.*,s.fresh>now()-interval '10 minutes' as recent from sessions s join members m on m.id=s.member and m.version=s.version where s.token=$1 and s.expires>now() and m.active and m.admin=$2 and (not m.temporary or m.valid_until>now())",
@@ -675,22 +795,6 @@ export default async function api(req, ctx) {
       )
       return reply({})
     }
-    if (a === 'pulse' || a === 'updates') {
-      // Compare just the visible IDs and edit times. No unchanged message bodies in a poll.
-      const visible = b.visible ?? []
-      check(Array.isArray(visible) && visible.length <= 30)
-      const target = a === 'pulse' ? number(b.room) : null
-      const row = await one(
-        `select array(select m.display from typing t join members m on m.id=t.member where m.active and not m.temporary and t.room=$1 and t.until_time>now() and m.id<>$2 and not exists(select 1 from content c where c.room=t.room and c.author=t.member and c.created>t.until_time-interval '6 seconds') limit 3) as typing,
-      (select coalesce(json_object_agg(c.id,c.edited),'{}') from content c where c.id=any($4::int[]) and c.room is not distinct from $1 and c.parent is null and c.expires>now()) as visible,
-      (select coalesce(json_agg(p),'[]') from (${timeline((target ? 'c.room=$1' : 'c.room is null and c.parent is null') + ' and c.id>$3 and c.expires>now()', '$2', true)}) p) as rows`,
-        target,
-        m.id,
-        b.after ? number(b.after) : 0,
-        visible.map(number),
-      )
-      return reply(row)
-    }
     if (a === 'group')
       return reply(
         (await one(
@@ -771,82 +875,6 @@ export default async function api(req, ctx) {
         ...args,
       )
       return reply({ rows: b.after ? rows.reverse() : rows })
-    }
-    if (a === 'write') {
-      check(!(b.room && b.parent))
-
-      const body = str(b.body, b.room ? 1000 : 2000, true),
-        image = b.image || null
-      if (image) {
-        check(
-          typeof image === 'string' &&
-            image.length <= 480000 &&
-            /^data:image\/(?:webp;base64,UklGR|jpeg;base64,\/9j\/)[A-Za-z0-9+/]+={0,2}$/.test(
-              image,
-            ),
-          'Invalid or oversized photo.',
-        )
-        const bytes = Buffer.from(image.split(',')[1], 'base64')
-        check(
-          bytes.length > 12 &&
-            (image.startsWith('data:image/jpeg;')
-              ? bytes[0] === 255 && bytes[1] === 216
-              : bytes.toString('ascii', 8, 12) === 'WEBP'),
-          'Invalid photo format.',
-        )
-        await limit('images' + m.id, 20, 3600)
-      }
-      check(image || body, 'Write a message or attach a photo.')
-      const parent = b.parent ? number(b.parent) : null,
-        room = b.room ? number(b.room) : null,
-        quoted = b.quoted ? number(b.quoted) : null
-      check(!quoted || parent || room)
-      const key = b.requestId ? str(b.requestId, 36) : null
-      let row = await one(
-        writeSQL,
-        m.id,
-        body,
-        image,
-        room,
-        parent,
-        digest('post' + m.id),
-        key,
-        quoted,
-      )
-      const fresh = !!row.id
-      if (!fresh && key) {
-        const existing = await one(
-          'select id,created,expires,body from content where author=$1 and request_id=$2 and room is not distinct from $3 and parent is not distinct from $4 and body=$5 and image is not distinct from $6 and quoted is not distinct from $7 and expires>now()',
-          m.id,
-          key,
-          room,
-          parent,
-          body,
-          image,
-          quoted,
-        )
-        if (existing) row = existing
-      }
-      check(!row.hits || row.hits <= 35, 'Too many posts. Wait a minute.', 429)
-      check(row.id, 'The original message expired or was removed.')
-      if (fresh) await notify(m.id, { room, parent, body })
-      return reply({
-        id: row.id,
-        author: m.id,
-        display: m.display,
-        batch: m.batch,
-        portrait: m.portrait,
-        admin: m.admin,
-        created: row.created,
-        expires: row.expires,
-        body,
-        photo: !!image,
-        mine: [],
-        likes: 0,
-        reposts: 0,
-        replies: 0,
-        quote: row.quote,
-      })
     }
     if (a === 'react') {
       const id = number(b.id),
