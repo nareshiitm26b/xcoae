@@ -44,3 +44,9 @@ The local comparison above describes the first 1.2 build. The first Netlify prev
 ## Navigating between tabs
 
 The open tab reuses up to 16 recent first pages for two minutes while refreshing them in the background. Sign-out clears the cache. A full reload starts with a fresh authenticated read. Expired posts are filtered before rendering. The preview fetches the personal feed after Home appears. The thread view can display the tapped post immediately and requests the current original and replies together. Feed, directory and batched photo reads now include session validation in the same SQL statement. The Members detail request is separate and never goes into the page cache. The browser test holds back server responses while switching tabs and opening a post.
+
+## 1.3 Astra
+
+The 1.2 photo path checked the session, updated the upload limit and then wrote the post in three sequential database calls. The 1.3 path combines those operations with ordered album storage in one statement. This is verified by the Server-Timing assertion in tests/astra.test.mjs. A retry may need a second query. Push delivery runs separately using Netlify waitUntil. Text-only posts already took one foreground database call in 1.2.
+
+The browser resizes two files at a time, keeps bytes outside feed responses, starts visible image loads during rendering and fetches up to four tiles per call. Only four album tiles render in the feed. Previously viewed tabs can reuse a recent page for 3.5 seconds without a new request. The Home update interval is six seconds and Atti uses 2.2 seconds when visible. These intervals increase active polling traffic relative to 1.2. Measure actual response time on the target network before drawing conclusions about latency.

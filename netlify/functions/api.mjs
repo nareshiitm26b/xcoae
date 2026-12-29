@@ -14,7 +14,7 @@ import {
   alertsSQL,
   birthdaysSQL,
 } from '../../lib/activity.mjs'
-import { deliver, publicKey, validDevice } from '../../lib/push.mjs'
+import { deliver, identity, validDevice } from '../../lib/push.mjs'
 let cachedClient, cachedURL
 function database() {
   let value = process.env.DATABASE_URL
@@ -192,7 +192,7 @@ export default async function api(req, ctx) {
       403,
     )
     const raw = await req.text()
-    check(raw.length < 505000, 'Choose a smaller photo.')
+    check(raw.length < 3000000, 'Choose fewer or smaller photos.')
     let b
     try {
       b = JSON.parse(raw)
@@ -229,8 +229,7 @@ export default async function api(req, ctx) {
       one = async (...args) => (await q(...args))[0]
     const token = digest(rawToken || '')
     async function notify(id, event) {
-      if (!publicKey()) return
-      const task = deliver(q, id, event).catch(() =>
+      const task = deliver(q, id, event, origin).catch(() =>
         console.warn('Push delivery unavailable'),
       )
       if (ctx.waitUntil) ctx.waitUntil(task)
@@ -412,8 +411,14 @@ export default async function api(req, ctx) {
       check(!(b.room && b.parent))
 
       const body = str(b.body, b.room ? 1000 : 2000, true),
-        image = b.image || null
-      if (image) {
+        images = b.images ?? (b.image ? [b.image] : [])
+      check(
+        Array.isArray(images) && images.length <= 8 && !(b.images && b.image),
+        'Choose up to eight photos.',
+      )
+      const image = images[0] ?? null,
+        extras = JSON.stringify(images.slice(1))
+      for (const image of images) {
         check(
           typeof image === 'string' &&
             image.length <= 480000 &&
@@ -430,10 +435,6 @@ export default async function api(req, ctx) {
               : bytes.toString('ascii', 8, 12) === 'WEBP'),
           'Invalid photo format.',
         )
-        const uploader = await one(sessionViewer('$1', '$2'), token, staff)
-        check(uploader, 'Please sign in again.', 401)
-        check(!uploader.temporary, 'Change your temporary password first.', 403)
-        await limit('images' + uploader.id, 20, 3600)
       }
       check(image || body, 'Write a message or attach a photo.')
       const parent = b.parent ? number(b.parent) : null,
@@ -451,6 +452,7 @@ export default async function api(req, ctx) {
         staff,
         key,
         quoted,
+        extras,
       )
       const m = row?.actor
       check(m && m.admin === staff, 'Please sign in again.', 401)
@@ -458,7 +460,7 @@ export default async function api(req, ctx) {
       const fresh = !!row.id
       if (!fresh && key) {
         const existing = await one(
-          'select id,created,expires,body from content where author=$1 and request_id=$2 and room is not distinct from $3 and parent is not distinct from $4 and body=$5 and image is not distinct from $6 and quoted is not distinct from $7 and expires>now()',
+          "select id,created,expires,body from content where author=$1 and request_id=$2 and room is not distinct from $3 and parent is not distinct from $4 and body=$5 and image is not distinct from $6 and quoted is not distinct from $7 and coalesce((select jsonb_agg(ap.image order by ap.slot) from album_photos ap where ap.item=content.id),'[]'::jsonb)=$8::jsonb and expires>now()",
           m.id,
           key,
           room,
@@ -466,9 +468,15 @@ export default async function api(req, ctx) {
           body,
           image,
           quoted,
+          extras,
         )
         if (existing) row = existing
       }
+      check(
+        !row.uploads || row.uploads <= 20,
+        'Photo upload limit reached. Try again later.',
+        429,
+      )
       check(!row.hits || row.hits <= 35, 'Too many posts. Wait a minute.', 429)
       check(row.id, 'The original message expired or was removed.')
       if (fresh) await notify(m.id, { room, parent, body })
@@ -483,6 +491,7 @@ export default async function api(req, ctx) {
         expires: row.expires,
         body,
         photo: !!image,
+        photoCount: images.length,
         mine: [],
         likes: 0,
         reposts: 0,
@@ -553,15 +562,26 @@ export default async function api(req, ctx) {
           b.ids.length > 0 &&
           b.ids.length <= (faces ? 32 : 4),
       )
-      const sql = faces
-        ? 'select revision,photo from portraits where revision=any($3::uuid[])'
-        : 'select id,image,expires from content where id=any($3::int[]) and image is not null and expires>now()'
+      if (faces)
+        return reply(
+          await readPage(
+            `'photos',${arraySQL('select revision,photo from portraits where revision=any($3::uuid[])')}`,
+            [token, staff, b.ids],
+          ),
+        )
+      const ids = b.ids.map(number),
+        slots = b.slots ?? ids.map(() => 0)
+      check(
+        Array.isArray(slots) &&
+          slots.length === ids.length &&
+          slots.every((i) => Number.isInteger(i) && i >= 0 && i < 8),
+      )
+      const sql = `select c.id, p.slot,case when p.slot=0 then c.image else ap.image end as image,c.expires
+        from unnest($3::int[],$4::int[]) p(id,slot) join content c on c.id=p.id
+        left join album_photos ap on ap.item=c.id and ap.slot=p.slot
+        where c.image is not null and c.expires>now() and (p.slot=0 or ap.image is not null)`
       return reply(
-        await readPage(`'photos',${arraySQL(sql)}`, [
-          token,
-          staff,
-          faces ? b.ids : [...new Set(b.ids.map(number))],
-        ]),
+        await readPage(`'photos',${arraySQL(sql)}`, [token, staff, ids, slots]),
       )
     }
     if (a === 'list') {
@@ -822,21 +842,20 @@ export default async function api(req, ctx) {
       )
       return reply({ preferences: options })
     }
-    if (a === 'device')
-      return reply({
-        key: publicKey(),
-        enabled: !!(await one(
-          'select 1 from devices where session_token=$1',
-          token,
-        )),
-      })
+    if (a === 'device') {
+      const [key, active] = await Promise.all([
+        identity(q, origin),
+        one('select 1 from devices where session_token=$1', token),
+      ])
+      return reply({ key: key?.publicKey || null, enabled: !!active })
+    }
     if (a === 'subscribe') {
       if (b.device === null) {
         await q('delete from devices where session_token=$1', token)
         return reply({})
       }
       check(
-        publicKey() && validDevice(b.device),
+        validDevice(b.device) && !!(await identity(q, origin)),
         'This notification provider is unavailable.',
       )
       await limit('device' + m.id, 10, 600)

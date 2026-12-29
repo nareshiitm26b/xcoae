@@ -2185,3 +2185,116 @@ blockquote {
 #composer.sending > .row:not(.tools) {
   display: none;
 }
+
+/* 1.3 Astra */
+.memberCard {
+  text-align: center;
+}
+.memberCard .avatar {
+  margin: 4px auto 15px;
+  width: clamp(146px, 42vw, 192px);
+  height: clamp(146px, 42vw, 192px);
+  font-size: 44px;
+  box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px var(--line);
+}
+.memberCard dl {
+  text-align: left;
+  margin: 18px auto;
+  max-width: 440px;
+}
+.portraitOpen {
+  padding: 0;
+  cursor: zoom-in;
+  margin: auto;
+  display: block;
+}
+.fullPortrait {
+  width: min(82vw, 480px);
+}
+#editProfile .primary {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+}
+.album {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: 1fr;
+  gap: 3px;
+  aspect-ratio: 1.15;
+  border-radius: 17px;
+  overflow: hidden;
+  margin-block: 10px;
+}
+.album.grid2 { aspect-ratio: 1.55; }
+.grid3 .picture:first-child { grid-row: span 2; }
+.album .picture, .album .picture:is(.waiting,.failed) {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  min-height: 0;
+  min-width: 0;
+  aspect-ratio: auto;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+.album .picture img {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  width: 100%;
+  object-fit: cover;
+}
+.album .remaining {
+  position: absolute;
+  inset: 0;
+  background: #07142299;
+  color: white;
+  font-size: 26px;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+}
+.album .failed .remaining { display: none; }
+.bubble:has(.album) { width: min(85%, 350px); }
+#preview:has(.draftTile) {
+  display: flex;
+  gap: 6px;
+  padding: 6px 0;
+  overflow-x: auto;
+}
+.draftTile {
+  flex: none;
+  position: relative;
+}
+#preview .draftTile img {
+  display: block;
+  object-fit: cover;
+  width: 86px;
+  height: 86px;
+  border-radius: 13px;
+}
+#preview .draftTile button {
+  width: 32px;
+  height: 32px;
+  left: auto;
+  right: 3px;
+  top: 3px;
+  border-radius: 50%;
+}
+.albumControls {
+  margin-top: 12px;
+  display: flex;
+  justify-content: space-around;
+  align-items: center;
+  min-width: min(78vw, 320px);
+}
+.albumControls a {
+  display: inline-flex;
+  gap: 6px;
+  color: var(--text);
+  align-items: center;
+  text-decoration: none;
+}
+.albumFull { touch-action: pan-y; max-height: 58dvh; }
