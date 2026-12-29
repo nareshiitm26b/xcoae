@@ -9,6 +9,7 @@ export async function fixture(migrate = true) {
   const db = new PGlite()
   await db.exec(await readFile('schema.sql', 'utf8'))
   if (migrate) await db.exec(await readFile('migrations/1.2.sql', 'utf8'))
+  if (migrate) await db.exec(await readFile('migrations/1.3.sql', 'utf8'))
   const client = {
     query: async (s, v) => {
       try {

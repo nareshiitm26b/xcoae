@@ -43,6 +43,9 @@ test('upgrade preserves existing content and credentials. New writes, profiles a
     migration = await readFile('migrations/1.2.sql', 'utf8')
   await f.db.exec(migration)
   await f.db.exec(migration)
+  const astra = await readFile('migrations/1.3.sql', 'utf8')
+  await f.db.exec(astra)
+  await f.db.exec(astra)
   assert.deepEqual(await snapshot(), before)
   const call = async (action, args = {}, i = 0, status = 200) => {
     const response = await api(

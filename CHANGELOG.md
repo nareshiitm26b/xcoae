@@ -1,3 +1,10 @@
+# XCoAE 1.3 Astra
+
+- Fixed profile validation in both portals. Password confirmation is enabled only when changing a sign-in email.
+- Added centred, expandable member portraits and up to eight photos per post, reply or chat message. The first four photos form a grid with an overflow count.
+- A photo post now validates the viewer, enforces both quotas and saves all photos in one atomic database call. Text feeds carry counts only. Nearby photos load in batches. Recent tab switches reuse the first page for 3.5 seconds.
+- Added an Android permission invitation, server-managed Web Push setup when host keys are absent and a daily birthday digest for opted-in members. The existing 1.2 database needs migrations/1.3.sql before release.
+
 # XCoAE 1.2 Pro
 
 ## Preview update

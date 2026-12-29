@@ -1,5 +1,13 @@
 # Database review and recovery
 
+## Upgrade from 1.2 to 1.3 Astra
+
+Test migrations/1.3.sql as one transaction on the isolated 1.2 preview database. Check the counts below before and after. Existing photos stay on the original post. Additional photos are tied to it and expire with it. The migration also adds a date marker to devices and an origin-specific private table for Web Push identity when hosting keys are absent. Never export the contents to a client or a public archive.
+
+After approval, confirm a current recovery point before an authorised production upgrade. On a working 1.2 site, apply only 1.3.sql and verify the extra tables and column before merging. For an app rollback restore the previous Netlify build, revert the corresponding merge and leave the additions intact. The previous version will display the first photo only. For database recovery restore into a separate branch and reconcile later changes before any cutover.
+
+## Older upgrade from 1.1 to 1.2
+
 Version 1.2 needs the additive changes in 1.2.sql. The original schema.sql stays unchanged. Never run the base schema on an installed portal.
 
 ## Preflight

@@ -308,7 +308,7 @@ function login() {
  <div id="signError" class="error" role="alert" hidden></div>${submit('Sign in', 'ArrowRight')}</form>
  <div class="or">or</div>${btn('passkey', 'Fingerprint', 'Sign in with passkey', 'outline wide')}
  <div class="help">Need help signing in? ${btn('help', '', 'Get help', 'link')}</div></div>
- <footer>${ic('LockKeyhole', 15)} Private network · ${staff ? 'Staff' : 'Invited alumni'} only · v1.2 Pro</footer></section></div>`
+ <footer>${ic('LockKeyhole', 15)} Private network · ${staff ? 'Staff' : 'Invited alumni'} only · v1.3 Astra</footer></section></div>`
   if (keys.supported()) keys.prepare(false)
   if (!keys.supported()) {
     $('.or').hidden = true
@@ -474,6 +474,18 @@ window.addEventListener('beforeinstallprompt', (e) => {
 })
 if ('serviceWorker' in navigator)
   navigator.serviceWorker.register('/sw.js').catch(() => {})
+navigator.serviceWorker?.addEventListener('message', (event) => {
+  if (
+    event.data?.type !== 'open-alerts' ||
+    !me ||
+    me.temporary ||
+    !$('.layout')
+  )
+    return
+  if (dialog.open || attached || $('#composer textarea')?.value.trim())
+    return toast('Open Notifications to check your activity.')
+  navigate('alerts')
+})
 window.addEventListener('pageshow', (e) => {
   if (e.persisted) {
     login()
@@ -603,7 +615,7 @@ async function shell() {
 }
 function composer() {
   return `<form id="composer"><div id="quoting" hidden></div><div class="row">${avatar(me)}<textarea maxlength="${view === 'chat' ? 1000 : 2000}" aria-label="Write" name="body" placeholder="${view === 'chat' ? 'Message the group…' : view === 'thread' ? 'Post your reply…' : 'What’s happening?'}" rows="2"></textarea></div>
- <div id="suggest"></div><div id="preview"></div><div class="row tools"><input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden>${ib('attach', 'Image', 'Add photo')}${ib('mention', 'AtSign', 'Mention a member')}<small id="count"></small><div class="grow"></div><button type="submit" aria-label="${view === 'chat' ? 'Send message' : view === 'thread' ? 'Reply' : 'Post'}" class="primary">${view === 'chat' ? ic('Send', 18) + ' Send' : view === 'thread' ? 'Reply' : 'Post'}</button></div></form>`
+ <div id="suggest"></div><div id="preview"></div><div class="row tools"><input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp" hidden>${ib('attach', 'Image', 'Add photo')}${ib('mention', 'AtSign', 'Mention a member')}<small id="count"></small><div class="grow"></div><button type="submit" aria-label="${view === 'chat' ? 'Send message' : view === 'thread' ? 'Reply' : 'Post'}" class="primary">${view === 'chat' ? ic('Send', 18) + ' Send' : view === 'thread' ? 'Reply' : 'Post'}</button></div></form>`
 }
 function post(r, compact = false) {
   const id = r.id,
@@ -629,7 +641,7 @@ function post(r, compact = false) {
     chat = view === 'chat',
     quote = r.quote && Date.parse(r.quote.expires) > Date.now() ? r.quote : null
   return `<article class="${chat ? 'bubble ' + (mine ? 'outgoing' : 'incoming') : compact ? 'comment' : ''}" data-item="${id}" data-exp="${Date.parse(r.expires)}"><div class="byline">${person({ ...r, id: r.author })}<small>${chat ? new Date(r.created).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '· ' + when(r.created)}${r.edited ? ' · edited' : ''}</small><div class="grow"></div>${mine ? ib('revise', 'PenLine', 'Edit', 'muted', 'data-id="' + id + '"') : ''}${me.admin || r.author === me.id ? ib('remove', 'Trash2', 'Delete', 'muted', 'data-id="' + id + '"') : ''}</div>
- <div class="copy">${quote ? '<blockquote data-until="' + Date.parse(quote.expires) + '"><b>' + esc(quote.display) + '</b>' + rich(quote.text || 'Photo') + '</blockquote>' : ''}<div class="body">${rich(r.body)}</div>${r.photo ? '<button class="picture waiting" aria-label="Open photo" data-act="zoom" data-id="' + id + '"><img decoding="async" data-photo="' + id + '" alt="Attached photo"></button>' : ''}
+ <div class="copy">${quote ? '<blockquote data-until="' + Date.parse(quote.expires) + '"><b>' + esc(quote.display) + '</b>' + rich(quote.text || 'Photo') + '</blockquote>' : ''}<div class="body">${rich(r.body)}</div>${r.photo ? albumMarkup(r) : ''}
  <div class="actions">${compact ? action('quote', 'Reply', 'Reply', 'Reply') : action('thread', 'MessageCircle', 'Replies', r.replies) + action('repost', 'Repeat2', 'Repost to profile', r.reposts)}${action('like', 'Heart', 'Like', r.likes)}${compact ? '' : action('bookmark', 'Bookmark', 'Bookmark') + action('share', 'Share', 'Share link')}${action('download', 'Download', 'Download')}</div></div></article>`
 }
 function draw() {
@@ -666,17 +678,116 @@ function draw() {
   paintFaces()
   photos()
 }
+const photoKey = (id, slot = 0) => (slot ? id + ':' + slot : id)
+function albumMarkup(r) {
+  const n = r.photoCount || 1
+  const tiles = Array.from(
+    { length: Math.min(n, 4) },
+    (_, slot) =>
+      `<button type="button" class="picture waiting" aria-label="Open photo ${slot + 1} of ${n}" data-act="zoom" data-id="${r.id}" data-slot="${slot}"><img decoding="async" data-photo="${photoKey(r.id, slot)}" alt="Photo ${slot + 1} of ${n}">${slot === 3 && n > 4 ? '<span class="remaining">+' + (n - 4) + '</span>' : ''}</button>`,
+  ).join('')
+  return n === 1
+    ? tiles
+    : `<div class="album grid${Math.min(n, 4)}">${tiles}</div>`
+}
+let galleryVersion = 0
+async function openAlbum(id, slot) {
+  const item =
+    rows.find((r) => r.id === id) || (original?.id === id ? original : null)
+  if (!item || Date.parse(item.expires) <= Date.now())
+    throw Error('This post expired.')
+  const n = item.photoCount || 1,
+    gen = generation,
+    version = ++galleryVersion
+  const step = (to, icon, title) =>
+    ib(
+      'albumStep',
+      icon,
+      title,
+      '',
+      `data-id="${id}" data-slot="${(to + n) % n}"`,
+    )
+  if (!dialog.open) pop('Photo', '<div class="pending"></div>')
+  let src
+  try {
+    src = await pictures.get(photoKey(id, slot))
+  } catch (e) {
+    if (version === galleryVersion && dialog.open)
+      pop(
+        'Photo unavailable',
+        btn(
+          'albumStep',
+          'RefreshCw',
+          'Try again',
+          'outline',
+          `data-id="${id}" data-slot="${slot}"`,
+        ),
+      )
+    return
+  }
+  if (
+    !dialog.open ||
+    gen !== generation ||
+    version !== galleryVersion ||
+    Date.parse(item.expires) <= Date.now()
+  )
+    return
+  const title = n > 1 ? `Photo ${slot + 1} of ${n}` : 'Photo'
+  const file =
+    'XCoAE-' +
+    id +
+    '-' +
+    (slot + 1) +
+    (src.startsWith('data:image/jpeg') ? '.jpg' : '.webp')
+  pop(
+    title,
+    `<img class="full albumFull" alt="${title}" src="${esc(src)}"><div class="albumControls">${n > 1 ? step(slot - 1, 'ArrowLeft', 'Previous photo') : ''}<a class="outline small" download="${file}" href="${esc(src)}">${ic('Download', 18)} Save photo</a>${n > 1 ? step(slot + 1, 'ArrowRight', 'Next photo') : ''}</div>`,
+  )
+  if (n > 1) {
+    const image = dialog.querySelector('.albumFull')
+    let start
+    image.ontouchstart = (e) => {
+      start = e.touches[0].clientX
+    }
+    image.ontouchend = (e) => {
+      const dx = e.changedTouches[0].clientX - start
+      if (Math.abs(dx) > 44)
+        dialog
+          .querySelector(
+            dx < 0
+              ? '[aria-label="Next photo"]'
+              : '[aria-label="Previous photo"]',
+          )
+          .click()
+    }
+    if (n > 4 && slot >= 3 && slot + 1 < n)
+      pictures.get(photoKey(id, slot + 1)).catch(() => {})
+  }
+}
+function previewPhotos() {
+  $('#preview').innerHTML = (attached || [])
+    .map(
+      (src, i) =>
+        `<span class="draftTile"><img alt="Preview ${i + 1}" src="${src}">${ib('clear', 'X', 'Remove photo ' + (i + 1), '', `data-slot="${i}"`)}</span>`,
+    )
+    .join('')
+}
 async function showPhoto(img) {
   const button = img.parentElement
+  img.dataset.loading = '1'
   button.classList.remove('failed')
   button.classList.add('waiting')
   try {
-    const src = await pictures.get(Number(img.dataset.photo))
+    const src = await pictures.get(
+      img.dataset.photo.includes(':')
+        ? img.dataset.photo
+        : Number(img.dataset.photo),
+    )
     if (!img.isConnected) return
     img.src = src
     await img.decode()
     button.classList.remove('waiting')
-    button.setAttribute('aria-label', 'Open photo')
+    button.setAttribute('aria-label', 'Open ' + img.alt)
     return src
   } catch {
     if (!img.isConnected) return
@@ -684,6 +795,8 @@ async function showPhoto(img) {
     button.classList.add('failed')
     button.setAttribute('aria-label', 'Retry photo')
     img.removeAttribute('src')
+  } finally {
+    delete img.dataset.loading
   }
 }
 const observer =
@@ -701,7 +814,12 @@ const observer =
     : { observe: showPhoto, disconnect() {} }
 function photos() {
   observer.disconnect()
-  all('[data-photo]:not([src])').forEach((img) => observer.observe(img))
+  all('[data-photo]:not([src])').forEach((img, i) => {
+    if (img.dataset.loading) return
+    if (i < 4 && img.getBoundingClientRect().top < innerHeight + 160)
+      showPhoto(img)
+    else observer.observe(img)
+  })
 }
 function query() {
   return view === 'chat'
@@ -787,6 +905,7 @@ async function refresh(more = false, quiet = false, revisit = false) {
     }
     const hit = revisit && pages.peek('list', args)
     if (hit) render(hit)
+    if (painted && pages.isFresh('list', args)) return
     const request = more
       ? api('list', { ...args, before: rows.at(-1).id })
       : pages.fetchPage('list', args)
@@ -944,7 +1063,7 @@ async function openView(next) {
           else pulse(gen).catch(() => {})
         }
       },
-      view === 'chat' ? 2800 : 10500,
+      view === 'chat' ? 2200 : 6000,
     )
 }
 setInterval(() => {
@@ -1012,7 +1131,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', async (e) => {
   if (e.target.id !== 'file' || !e.target.files[0]) return
   const gen = generation,
-    file = e.target.files[0],
+    files = Array.from(e.target.files),
     publish = $('#composer [type=submit]')
   const attach = $('[data-act="attach"]')
   if (publish.disabled) return
@@ -1020,14 +1139,18 @@ document.addEventListener('change', async (e) => {
   const preview = $('#preview')
   preview.setAttribute('aria-busy', 'true')
   try {
-    const data = await compressPhoto(file)
-    if (gen !== generation) return
-    attached = data
-    $('#preview').innerHTML =
-      '<img alt="Preview" src="' +
-      data +
-      '">' +
-      ib('clear', 'X', 'Remove photo')
+    if (files.length + (attached?.length || 0) > 8)
+      throw Error('Choose up to 8 photos in a post.')
+    const results = []
+    for (let i = 0; i < files.length; i += 2) {
+      const part = await Promise.all(
+        files.slice(i, i + 2).map((file) => compressPhoto(file, false, true)),
+      )
+      if (gen !== generation) return
+      results.push(...part)
+    }
+    attached = [...(attached || []), ...results]
+    previewPhotos()
   } catch (err) {
     toast(err.message)
   } finally {
@@ -1091,8 +1214,9 @@ async function save(id, d, f) {
     if (clearPhoto) clearPhoto.disabled = true
     textarea.readOnly = fileButton.disabled = true
     let sent
-    const fingerprint = JSON.stringify([d.body, quoted?.id, attached])
-    if (f.last !== fingerprint) {
+    const fingerprint = JSON.stringify([d.body, quoted?.id])
+    if (f.last !== fingerprint || f.album !== attached) {
+      f.album = attached
       f.last = fingerprint
       f.sendKey = crypto.randomUUID()
     }
@@ -1114,7 +1238,7 @@ async function save(id, d, f) {
         body: encodeMentions(f, d.body),
         quoted: quoted?.id,
         requestId: f.sendKey,
-        image: attached,
+        images: attached || [],
         room: view === 'chat' ? room : null,
         parent: view === 'thread' ? focusPost : null,
       })
@@ -1125,9 +1249,13 @@ async function save(id, d, f) {
       if (clearPhoto) clearPhoto.disabled = false
     }
     if (gen !== generation) return
-    if (attached) pictures.put(sent.id, attached, sent.expires)
+    if (attached)
+      attached.forEach((image, slot) =>
+        pictures.put(photoKey(sent.id, slot), image, sent.expires),
+      )
     f.reset()
     textarea.style.height = ''
+    delete f.album
     delete f.last
     f.tags = null
     clearQuote()
@@ -1178,6 +1306,7 @@ async function save(id, d, f) {
     ).me
     if (me.email !== oldEmail || me.display !== oldDisplay) keys.updateLabel(me)
     close()
+    toast('Profile saved')
     await navigate('profile')
   } else if (id === 'invite' || id === 'edit') {
     const data = await api(id, d)
@@ -1267,8 +1396,10 @@ async function interact(a, el) {
   } else if (a === 'more') await refresh(true)
   else if (a === 'attach') $('#file').click()
   else if (a === 'clear') {
-    attached = null
-    $('#preview').innerHTML = ''
+    if ($('#composer [type=submit]').disabled) return
+    attached = attached?.filter((_, i) => i !== +el.dataset.slot)
+    if (!attached?.length) attached = null
+    previewPhotos()
   } else if (['like', 'bookmark', 'repost'].includes(a)) {
     const on = !el.classList.contains('on'),
       item = rows.find((r) => r.id === id) || original
@@ -1302,10 +1433,9 @@ async function interact(a, el) {
       else await refresh()
     }
   } else if (a === 'zoom') {
-    const img = el.querySelector('img')
-    const src = img.getAttribute('src') || (await showPhoto(img))
-    if (src && el.isConnected)
-      pop('Photo', '<img class="full" alt="Full photo" src="' + esc(src) + '">')
+    if (el.classList.contains('failed'))
+      await showPhoto(el.querySelector('img'))
+    else await openAlbum(id, +el.dataset.slot)
   } else if (a === 'share') {
     const url = location.origin + '/#post-' + id
     if (navigator.share) {
@@ -1327,6 +1457,7 @@ async function interact(a, el) {
       $('dialog input').select()
     }
   } else if (a === 'download') {
+    if (el.closest('article').querySelector('.album')) return openAlbum(id, 0)
     const article = el.closest('article'),
       img = article.querySelector('img[data-photo]'),
       link = document.createElement('a')
@@ -1532,7 +1663,7 @@ async function memberCard(gen) {
         timeZone: 'UTC',
       })
     $('#content').innerHTML =
-      `<section class="profile memberCard">${avatar(u)}<h2>${esc(u.display)}</h2><dl><dt>Bio</dt><dd>${esc(u.bio || 'No bio yet')}</dd><dt>Phone number</dt><dd>${value(u.phone)}</dd><dt>Date of birth</dt><dd>${value(date)}</dd></dl></section>`
+      `<section class="profile memberCard">${u.portrait ? '<button class="portraitOpen" data-act="viewPortrait" aria-label="View profile photo">' + avatar(u) + '</button>' : avatar(u)}<h2>${esc(u.display)}</h2><dl><dt>Bio</dt><dd>${esc(u.bio || 'No bio yet')}</dd><dt>Phone number</dt><dd>${value(u.phone)}</dd><dt>Date of birth</dt><dd>${value(date)}</dd></dl></section>`
     paintFaces()
   }
   paint(user, true)
@@ -1545,7 +1676,7 @@ async function memberCard(gen) {
 function settings() {
   pop(
     'Settings',
-    `<div class="settingList">${btn('editProfile', 'PenLine', 'Edit profile')}${btn('portrait', 'Camera', 'Profile photo')}${btn('security', 'Fingerprint', 'Security & passkeys')}${btn('notifications', 'Bell', 'Notifications')}${btn('theme', 'Moon', 'Change appearance')}${btn('install', 'Download', 'Install app')}${btn('logout', 'LogOut', 'Sign out', 'danger')}</div><small>XCoAE 1.2 Pro</small>`,
+    `<div class="settingList">${btn('editProfile', 'PenLine', 'Edit profile')}${btn('portrait', 'Camera', 'Profile photo')}${btn('security', 'Fingerprint', 'Security & passkeys')}${btn('notifications', 'Bell', 'Notifications')}${btn('theme', 'Moon', 'Change appearance')}${btn('install', 'Download', 'Install app')}${btn('logout', 'LogOut', 'Sign out', 'danger')}</div><small>XCoAE 1.3 Astra</small>`,
   )
 }
 function editProfile() {
@@ -1554,10 +1685,16 @@ function editProfile() {
     `<form id="editProfile">${field('Display name', 'display', 'text', me.display, 'required maxlength="48"')}<label>Bio<textarea name="bio" rows="2" maxlength="160">${esc(me.bio)}</textarea></label><small>Your sign-in email stays private. Choose what other signed-in members can see.</small>${field('Date of birth', 'dob', 'date', me.dob, me.dob ? 'required' : '')}${field('Phone', 'phone', 'tel', me.phone, 'maxlength="24"')}<label class="toggle">Show my phone number to members<input type="checkbox" name="showPhone" ${me.showPhone ? 'checked' : ''}></label><label class="toggle">Show my full date of birth to members<input type="checkbox" name="showDob" ${me.showDob ? 'checked' : ''}></label>${field('Sign-in email', 'email', 'email', me.email)}<div hidden id="confirmEmail">${pass('Confirm password for new email', 'current')}</div>${submit('Save profile')}</form>`,
   )
   const input = $('#editProfile [name=email]')
-  input.oninput = () => {
-    $('#confirmEmail').hidden = input.value.trim().toLowerCase() === me.email
-    $('#confirmEmail input').required = !$('#confirmEmail').hidden
+  const syncPassword = () => {
+    const confirm = $('#confirmEmail input'),
+      changed = input.value.trim().toLowerCase() !== me.email.toLowerCase()
+    $('#confirmEmail').hidden = !changed
+    confirm.required = changed
+    confirm.disabled = !changed
+    if (!changed) confirm.value = ''
   }
+  input.oninput = input.onchange = syncPassword
+  syncPassword()
 }
 const tokenPattern = /@([a-f0-9]{12}):([\p{L}\p{M}\p{N}_-]+)/gu
 function rich(text) {
@@ -1775,7 +1912,26 @@ async function extraSave(id, d, f) {
 }
 async function extraAction(a, el) {
   const id = Number(el.dataset.id)
-  if (a === 'portrait' || a === 'logo') photoForm(a === 'logo')
+  if (a === 'viewPortrait') {
+    const img = el.querySelector('img'),
+      revision = img?.dataset.portrait
+    if (!revision) throw Error('Photo unavailable.')
+    const src =
+      faces.get(revision) ||
+      (await api('portraits', { ids: [revision] })).photos[0]?.photo
+    if (!src) throw Error('Photo unavailable.')
+    if (
+      view === 'member' &&
+      $('.portraitOpen img')?.dataset.portrait === revision
+    )
+      pop(
+        'Profile photo',
+        '<img class="full fullPortrait" alt="Profile photo" src="' +
+          esc(src) +
+          '">',
+      )
+  } else if (a === 'albumStep') await openAlbum(id, +el.dataset.slot)
+  else if (a === 'portrait' || a === 'logo') photoForm(a === 'logo')
   else if (a === 'removePhoto') {
     if (confirm('Remove this picture?'))
       await changePhoto(el.dataset.kind, null)
@@ -1873,8 +2029,12 @@ async function extraAction(a, el) {
     )
   } else if (a === 'notifications') await notificationSettings()
   else if (a === 'enablePush') await enablePush()
+  else if (a === 'allowAlerts') await enablePush(true)
   else if (a === 'disablePush') {
     await api('subscribe', { device: null })
+    try {
+      localStorage.removeItem('push-13-' + me.id)
+    } catch {}
     await notificationSettings()
   } else return false
   return true
@@ -1997,6 +2157,8 @@ async function inbox(gen) {
 async function notificationSettings() {
   const gen = generation
   deviceStatus = await api('device')
+  if (!pushSupported() || Notification.permission !== 'granted')
+    deviceStatus.enabled = false
   if (gen !== generation) return
   pop(
     'Notifications',
@@ -2013,16 +2175,37 @@ async function notificationSettings() {
       )
       .join(
         '',
-      )}<small>Birthday announcements show your name on the day, using India time. Announcements never include your birth year.</small>${submit('Save preferences')}</form><h3 class="device">On this device</h3>${deviceStatus.enabled ? btn('disablePush', 'Bell', 'Disable device alerts', 'wide') : deviceStatus.key && 'PushManager' in window && 'Notification' in window ? btn('enablePush', 'Bell', 'Allow device notifications', 'outline wide') : '<p>In-app alerts are available. Device alerts need Web Push setup and a supported browser.</p>'}`,
+      )}<small>Birthday announcements show your name on the day, using India time. Announcements never include your birth year.</small>${submit('Save preferences')}</form><h3 class="device">On this device</h3>${deviceStatus.enabled ? btn('disablePush', 'Bell', 'Disable device alerts', 'wide') : deviceStatus.key && pushSupported() ? (Notification.permission === 'denied' ? '<p>Notifications are blocked. In Chrome, open Site settings and allow Notifications for this site. Check Android app permissions too.</p>' : btn('enablePush', 'Bell', 'Allow device notifications', 'outline wide')) : '<p>In-app alerts are available. Device alerts need Web Push setup and a supported browser.</p>'}`,
   )
 }
-async function enablePush() {
-  const permission = await Notification.requestPermission()
+function pushSupported() {
+  return (
+    window.isSecureContext &&
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window
+  )
+}
+async function enablePush(fromOffer = false) {
+  const owner = me?.id
+  const permission =
+    Notification.permission === 'granted'
+      ? 'granted'
+      : await Notification.requestPermission()
   if (permission !== 'granted')
     throw Error(
       'Device notifications are off. You can change this in your browser settings.',
     )
-  const reg = await navigator.serviceWorker.ready
+  if (fromOffer && fromOffer !== 'renew') deviceStatus = await api('device')
+  if (!deviceStatus?.key)
+    throw Error('Notifications are unavailable right now. Try again later.')
+  if (owner !== me?.id) return
+  const reg = await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(Error('Reopen the app to finish setup.')), 9000),
+    ),
+  ])
   const key = Uint8Array.from(
     atob(deviceStatus.key.replace(/-/g, '+').replace(/_/g, '/') + '='),
     (c) => c.charCodeAt(0),
@@ -2039,19 +2222,49 @@ async function enablePush() {
     applicationServerKey: key,
     userVisibleOnly: true,
   })
+  if (owner !== me?.id) return
   await api('subscribe', { device: sub.toJSON() })
+  try {
+    localStorage.setItem('push-13-' + me.id, 'on')
+  } catch {}
+  if (fromOffer === 'renew') return
+  toast('Device notifications enabled')
   await notificationSettings()
 }
-function offerNotifications() {
-  if (!me || me.temporary || dialog.open || !$('.layout')) return
+async function offerNotifications() {
+  if (
+    !me ||
+    me.temporary ||
+    !pushSupported() ||
+    Notification.permission === 'denied'
+  )
+    return
+  const owner = me,
+    k = 'asked-13-' + (staff ? 'staff-' : 'alumni-') + owner.id
   try {
-    const k = 'asked-' + me.id
-    if (localStorage.getItem(k)) return
+    if (
+      Notification.permission === 'granted' &&
+      localStorage.getItem('push-13-' + owner.id) === 'on'
+    ) {
+      const status = await api('device')
+      if (!status.enabled && me === owner && status.key) {
+        deviceStatus = status
+        await enablePush('renew')
+      }
+      return
+    }
+    if (
+      localStorage.getItem(k) ||
+      dialog.open ||
+      !$('.layout') ||
+      document.hidden
+    )
+      return
     localStorage.setItem(k, 'yes')
     pop(
-      'Stay up to date',
-      '<p>Choose which posts, mentions, group messages, birthdays and security events you want to hear about.</p>' +
-        btn('notifications', 'Bell', 'Choose notifications', 'primary wide') +
+      'Allow notifications?',
+      '<p>Receive posts, replies, Atti messages and birthday reminders even when XCoAE is closed. Change categories anytime in Settings.</p>' +
+        btn('allowAlerts', 'Bell', 'Allow notifications', 'primary wide') +
         btn('close', '', 'Maybe later', 'wide'),
     )
   } catch {}
@@ -2072,9 +2285,12 @@ function startExtras() {
   if (
     matchMedia('(display-mode: standalone)').matches ||
     navigator.standalone ||
-    installedHere
+    installedHere ||
+    /Android/i.test(navigator.userAgent)
   )
-    offerNotifications()
+    setTimeout(() => {
+      if (me === owner) offerNotifications()
+    }, 850)
 }
 let installedHere = false
 window.addEventListener('appinstalled', () => {

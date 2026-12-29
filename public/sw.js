@@ -19,6 +19,7 @@ self.addEventListener('push', (e) => {
       posts: 'New post or reply',
       groups: 'New group message',
       security: 'New account activity',
+      birthdays: 'Someone has a birthday today. Open XCoAE to see who.',
       mentions: 'You were mentioned',
     }[kind] || 'New activity'
   e.waitUntil(
@@ -27,11 +28,26 @@ self.addEventListener('push', (e) => {
       icon: '/icon-192.png',
       badge: '/badge-96.png',
       data: { staff },
+      ...(kind === 'birthdays' ? { tag: 'xcoae-birthdays' } : {}),
     }),
   )
 })
 self.addEventListener('notificationclick', (e) => {
   e.notification.close()
   const path = e.notification.data?.staff ? '/admin/' : '/'
-  e.waitUntil(self.clients.openWindow(path + '#alerts'))
+  e.waitUntil(
+    (async () => {
+      const windows = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      })
+      const target = windows.find((w) => new URL(w.url).pathname === path)
+      if (target) {
+        await target.focus()
+        target.postMessage({ type: 'open-alerts' })
+        return
+      }
+      return self.clients.openWindow(path + '#alerts')
+    })(),
+  )
 })
